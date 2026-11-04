@@ -62,6 +62,20 @@ func buildCdrFileName(supi string) string {
 	return "chf-" + hex.EncodeToString(sum[:]) + ".cdr"
 }
 
+// ftpAccess is the CGF's FTP account: its own server accepts it, and Login
+// uses it towards the billing server.
+func ftpAccess() Access {
+	user, password := factory.ChfConfig.GetCgfFtpCredentials()
+	return Access{
+		User: user,
+		Pass: password,
+		Fs:   "os",
+		Params: map[string]string{
+			"basePath": "/tmp",
+		},
+	}
+}
+
 func OpenServer(ctx context.Context, wg *sync.WaitGroup) *Cgf {
 	// Arguments vars
 	cgf = new(Cgf)
@@ -79,17 +93,8 @@ func OpenServer(ctx context.Context, wg *sync.WaitGroup) *Cgf {
 	}
 
 	cgf.ftpConfig = FtpConfig{
-		Version: 1,
-		Accesses: []Access{
-			{
-				User: "admin",
-				Pass: "free5gc",
-				Fs:   "os",
-				Params: map[string]string{
-					"basePath": "/tmp",
-				},
-			},
-		},
+		Version:  1,
+		Accesses: []Access{ftpAccess()},
 		Passive_transfer_port_range: PortRange{
 			Start: startPort,
 			End:   endPort,
@@ -97,8 +102,13 @@ func OpenServer(ctx context.Context, wg *sync.WaitGroup) *Cgf {
 		ListenAddress: factory.ChfConfig.Configuration.Sbi.BindingIPv4 + ":" + strconv.Itoa(cgfConfig.ListenPort),
 	}
 
-	file, err := os.Create("/tmp/config.json")
+	// The access list can hold a configured password, so only the CHF's own
+	// user may read the file; Chmod covers a file left by an earlier run.
+	file, err := os.OpenFile("/tmp/config.json", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
+		panic(err)
+	}
+	if err = file.Chmod(0o600); err != nil {
 		panic(err)
 	}
 	defer func() {
