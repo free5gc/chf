@@ -91,6 +91,10 @@ func validateAccountAnswer(
 	case charging_code.DiameterUserUnknown:
 		return fmt.Errorf("%w: no account for rating group %d",
 			charging.ErrChargingDataNotFound, request.MultipleServicesCreditControl.RatingGroup)
+	case diam.TooBusy:
+		// The ABMF refused the operation before touching the account.
+		return fmt.Errorf("%w: ABMF too busy for rating group %d",
+			charging.ErrCongested, request.MultipleServicesCreditControl.RatingGroup)
 	case diam.Success:
 	default:
 		return fmt.Errorf("ABMF rejected account operation: result=%d", response.ResultCode)

@@ -32,15 +32,87 @@ type accountResult struct {
 	expires     time.Time
 	timer       *time.Timer
 }
+
+// Accounts serializes operations per subscriber rating group only. The global
+// mutex guards in-memory maps and is never held during MongoDB I/O.
 type Accounts struct {
+	// ReplayWindow bounds both result retention and the accepted request age.
+	// Zero uses AccountReplayWindow. Set before serving requests.
+	ReplayWindow time.Duration
+	// MaxResults bounds retained results. Zero uses MaxAccountResults.
+	MaxResults int
+	// OperationTimeout bounds MongoDB work after the account lock is held, and
+	// separately how long a request waits for that lock. Zero uses 5s.
+	OperationTimeout time.Duration
+
 	mu       sync.Mutex
 	closed   bool
 	policies *mongo.Collection
 	results  map[string]*accountResult
+	locks    map[string]*accountLock
+}
+
+type accountLock struct {
+	ch   chan struct{}
+	refs int
 }
 
 func NewAccounts(db *mongo.Database) *Accounts {
 	return &Accounts{policies: db.Collection("policyData.ues.chargingData"), results: make(map[string]*accountResult)}
+}
+
+func (a *Accounts) window() time.Duration {
+	if a.ReplayWindow > 0 {
+		return a.ReplayWindow
+	}
+	return AccountReplayWindow
+}
+
+func (a *Accounts) capacity() int {
+	if a.MaxResults > 0 {
+		return a.MaxResults
+	}
+	return MaxAccountResults
+}
+
+func (a *Accounts) timeout() time.Duration {
+	if a.OperationTimeout > 0 {
+		return a.OperationTimeout
+	}
+	return 5 * time.Second
+}
+
+// lock waits for the per-account lock. A timeout here is not definitive: an
+// earlier attempt of the same operation may still hold the lock.
+func (a *Accounts) lock(ctx context.Context, key string) (func(), error) {
+	a.mu.Lock()
+	if a.locks == nil {
+		a.locks = make(map[string]*accountLock)
+	}
+	l := a.locks[key]
+	if l == nil {
+		l = &accountLock{ch: make(chan struct{}, 1)}
+		a.locks[key] = l
+	}
+	l.refs++
+	a.mu.Unlock()
+	release := func() {
+		a.mu.Lock()
+		l.refs--
+		if l.refs == 0 && a.locks[key] == l {
+			delete(a.locks, key)
+		}
+		a.mu.Unlock()
+	}
+	wait, cancel := context.WithTimeout(ctx, a.timeout())
+	defer cancel()
+	select {
+	case l.ch <- struct{}{}:
+		return func() { <-l.ch; release() }, nil
+	case <-wait.Done():
+		release()
+		return nil, fmt.Errorf("account busy: %w", wait.Err())
+	}
 }
 
 func accountIdentity(request *charging_datatype.AccountDebitRequest) (string, string, string, error) {
@@ -131,6 +203,7 @@ func calculateAccountResponse(request *charging_datatype.AccountDebitRequest, qu
 
 // Apply reads the same balance Webconsole edits. The response cache exists only
 // in this ABMF process; no replay history or account copy is stored in MongoDB.
+// ctx only carries cancellation; Apply applies its own timeouts.
 func (a *Accounts) Apply(
 	ctx context.Context, request *charging_datatype.AccountDebitRequest,
 ) (*charging_datatype.AccountDebitResponse, error) {
@@ -138,11 +211,7 @@ func (a *Accounts) Apply(
 	if err != nil {
 		return nil, err
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.closed {
-		return nil, ErrStopped
-	}
+	window := a.window()
 	now := time.Now()
 	// CHF freezes this ID before sending a debit. Its issue time cannot be
 	// refreshed by a late retransmission with a different EventTimestamp.
@@ -155,10 +224,24 @@ func (a *Accounts) Apply(
 		return nil, ErrExpired
 	}
 	stamp := time.Unix(issued, 0)
-	if now.Sub(stamp) >= AccountReplayWindow || stamp.After(now.Add(time.Minute)) {
+	if now.Sub(stamp) >= window || stamp.After(now.Add(time.Minute)) {
 		return nil, ErrExpired
 	}
+	ratingGroup := request.MultipleServicesCreditControl.RatingGroup
+	// Every operation with this ID targets the same document, so this lock also
+	// serializes duplicate deliveries of one operation.
+	unlock, err := a.lock(ctx, fmt.Sprintf("%s\x00%d", subscriber, ratingGroup))
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil, ErrStopped
+	}
 	if previous, ok := a.results[id]; ok {
+		a.mu.Unlock()
 		if previous.fingerprint != fingerprint {
 			return nil, ErrConflict
 		}
@@ -171,16 +254,25 @@ func (a *Accounts) Apply(
 		}
 		return &response, nil
 	}
-	if len(a.results) >= MaxAccountResults {
-		return nil, ErrCapacity
+	if len(a.results) >= a.capacity() {
+		a.mu.Unlock()
+		// Refused before touching the account: definitive, so the CHF may
+		// process the invocation again.
+		return nil, fmt.Errorf("%w: %d account results retained", ErrCongested, a.capacity())
 	}
-	filter := bson.M{"ueId": subscriber, "ratingGroup": request.MultipleServicesCreditControl.RatingGroup}
+	a.mu.Unlock()
+
+	// The timeout starts only once this operation owns the account.
+	opCtx, cancel := context.WithTimeout(ctx, a.timeout())
+	defer cancel()
+	expires := stamp.Add(window)
+	filter := bson.M{"ueId": subscriber, "ratingGroup": ratingGroup}
 	for attempt := 0; attempt < 32; attempt++ {
 		var balance account
-		if err = a.policies.FindOne(ctx, filter).Decode(&balance); err != nil {
+		if err = a.policies.FindOne(opCtx, filter).Decode(&balance); err != nil {
 			if errors.Is(err, mongo.ErrNoDocuments) {
 				return nil, fmt.Errorf("%w: no account for subscriber %s rating group %d",
-					ErrChargingDataNotFound, subscriber, request.MultipleServicesCreditControl.RatingGroup)
+					ErrChargingDataNotFound, subscriber, ratingGroup)
 			}
 			return nil, err
 		}
@@ -197,21 +289,21 @@ func (a *Accounts) Apply(
 			return nil, encodeErr
 		}
 		// Do not overwrite a concurrent Webconsole adjustment with a stale balance.
-		result, updateErr := a.policies.UpdateOne(ctx, bson.M{"_id": balance.ID, "quota": balance.Quota},
+		result, updateErr := a.policies.UpdateOne(opCtx, bson.M{"_id": balance.ID, "quota": balance.Quota},
 			bson.M{"$set": bson.M{"quota": strconv.FormatInt(remaining, 10)}})
 		if updateErr != nil {
 			// A lost database reply does not prove the debit failed. Keep this operation
 			// blocked in memory instead of issuing a second debit with the same identity.
-			a.cacheResult(id, &accountResult{
-				fingerprint: fingerprint, expires: stamp.Add(AccountReplayWindow),
-				err: fmt.Errorf("account write outcome unknown: %w", updateErr),
-			})
-			return nil, a.results[id].err
+			unknown := fmt.Errorf("account write outcome unknown: %w", updateErr)
+			a.mu.Lock()
+			a.cacheResult(id, &accountResult{fingerprint: fingerprint, expires: expires, err: unknown})
+			a.mu.Unlock()
+			return nil, unknown
 		}
 		if result.MatchedCount == 1 {
-			a.cacheResult(id, &accountResult{
-				fingerprint: fingerprint, body: body, expires: stamp.Add(AccountReplayWindow),
-			})
+			a.mu.Lock()
+			a.cacheResult(id, &accountResult{fingerprint: fingerprint, body: body, expires: expires})
+			a.mu.Unlock()
 			return response, nil
 		}
 	}
@@ -220,6 +312,9 @@ func (a *Accounts) Apply(
 
 // cacheResult is called with mu held. Replays keep the original issue-time deadline.
 func (a *Accounts) cacheResult(id string, result *accountResult) {
+	if a.closed {
+		return
+	}
 	if previous := a.results[id]; previous != nil && previous.timer != nil {
 		previous.timer.Stop()
 	}

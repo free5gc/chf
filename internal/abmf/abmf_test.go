@@ -21,7 +21,7 @@ func TestAccountWireAnswerRejectsFailureAndStaleResponse(t *testing.T) {
 		CcRequestType:                 charging_datatype.UPDATE_REQUEST,
 		MultipleServicesCreditControl: &charging_datatype.MultipleServicesCreditControl{RatingGroup: 10},
 	}
-	for _, kind := range []string{"success", "failure", "missing account", "session", "sequence", "type"} {
+	for _, kind := range []string{"success", "failure", "missing account", "too busy", "session", "sequence", "type"} {
 		t.Run(kind, func(t *testing.T) {
 			response := &charging_datatype.AccountDebitResponse{
 				SessionId: request.SessionId, CcRequestNumber: 7,
@@ -36,6 +36,9 @@ func TestAccountWireAnswerRejectsFailureAndStaleResponse(t *testing.T) {
 			case "missing account":
 				code = charging_code.DiameterUserUnknown
 				response.ResultCode = charging_code.DiameterUserUnknown
+			case "too busy":
+				code = diam.TooBusy
+				response.ResultCode = diam.TooBusy
 			case "session":
 				response.SessionId = "old-operation"
 			case "sequence":
@@ -55,6 +58,11 @@ func TestAccountWireAnswerRejectsFailureAndStaleResponse(t *testing.T) {
 					require.ErrorIs(t, err, charging.ErrChargingDataNotFound)
 				} else {
 					require.NotErrorIs(t, err, charging.ErrChargingDataNotFound)
+				}
+				if kind == "too busy" {
+					require.ErrorIs(t, err, charging.ErrCongested)
+				} else {
+					require.NotErrorIs(t, err, charging.ErrCongested)
 				}
 				require.Nil(t, decoded)
 			}

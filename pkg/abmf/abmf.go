@@ -22,7 +22,6 @@ import (
 	_ "net/http/pprof"
 	"strconv"
 	"sync"
-	"time"
 
 	"github.com/fiorix/go-diameter/diam"
 	"github.com/fiorix/go-diameter/diam/datatype"
@@ -49,6 +48,9 @@ func OpenServer(ctx context.Context, wg *sync.WaitGroup) {
 		return
 	}
 	accounts := charging.NewAccounts(mongoapi.Client.Database(mongodb.Name))
+	// Keep results only while the CHF can still retry their invocation.
+	accounts.ReplayWindow = charging.AccountWindowFor(factory.ChfConfig.Configuration.ChargingRetryRetention)
+	accounts.MaxResults = factory.ChfConfig.Configuration.AccountResultCapacity
 
 	err := dict.Default.Load(bytes.NewReader([]byte(charging_dict.AbmfDictionary)))
 	if err != nil {
@@ -113,15 +115,17 @@ func handleCCR(accounts *charging.Accounts) diam.HandlerFunc {
 			logger.AcctLog.Errorf("Parse CCR: %v", err)
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		response, err := accounts.Apply(ctx, &request)
+		// Apply starts its operation timeout after acquiring the account lock.
+		response, err := accounts.Apply(context.Background(), &request)
 		resultCode := uint32(diam.Success)
 		if err != nil {
 			logger.AcctLog.Errorf("Account operation failed: %v", err)
 			resultCode = diam.UnableToComply
-			if errors.Is(err, charging.ErrChargingDataNotFound) {
+			switch {
+			case errors.Is(err, charging.ErrChargingDataNotFound):
 				resultCode = charging_code.DiameterUserUnknown
+			case errors.Is(err, charging.ErrCongested):
+				resultCode = diam.TooBusy
 			}
 			response = &charging_datatype.AccountDebitResponse{
 				SessionId: request.SessionId, CcRequestNumber: request.CcRequestNumber,

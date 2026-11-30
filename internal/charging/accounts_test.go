@@ -255,7 +255,64 @@ func TestAccountCacheCapacityPreservesUnexpiredResults(t *testing.T) {
 		accounts.results[strconv.Itoa(sequence)] = &accountResult{expires: time.Now().Add(AccountReplayWindow)}
 	}
 	_, err := accounts.Apply(context.Background(), accountRequest())
-	require.ErrorIs(t, err, ErrCapacity, "capacity must not evict unexpired debit outcomes")
+	require.ErrorIs(t, err, ErrCongested, "capacity must not evict unexpired debit outcomes")
+
+	configured := &Accounts{results: make(map[string]*accountResult), MaxResults: 2}
+	defer configured.Stop()
+	configured.results["a"], configured.results["b"] = &accountResult{}, &accountResult{}
+	_, err = configured.Apply(context.Background(), accountRequest())
+	require.ErrorIs(t, err, ErrCongested, "the configured capacity applies")
+}
+
+// Results are only needed while the CHF can still retry their invocation; the
+// same window rejects requests issued before it, so eviction is safe.
+func TestAccountWindowFollowsRetryRetention(t *testing.T) {
+	require.Equal(t, time.Minute+AccountWindowMargin, AccountWindowFor(0))
+	require.Equal(t, 30*time.Second+AccountWindowMargin, AccountWindowFor(30*time.Second))
+	synctest.Test(t, func(t *testing.T) {
+		window := AccountWindowFor(30 * time.Second)
+		accounts := &Accounts{results: make(map[string]*accountResult), ReplayWindow: window}
+		defer accounts.Stop()
+		request := accountRequest()
+		_, id, fingerprint, err := accountIdentity(request)
+		require.NoError(t, err)
+		accounts.mu.Lock()
+		accounts.cacheResult(id, &accountResult{
+			fingerprint: fingerprint, err: ErrPending, expires: time.Now().Add(window),
+		})
+		accounts.mu.Unlock()
+		time.Sleep(window)
+		synctest.Wait()
+		accounts.mu.Lock()
+		empty := len(accounts.results) == 0
+		accounts.mu.Unlock()
+		require.True(t, empty, "results are evicted after the configured window")
+		_, err = accounts.Apply(context.Background(), request)
+		require.ErrorIs(t, err, ErrExpired, "an evicted operation cannot run again")
+	})
+}
+
+// Waiting for another operation's lock is bounded and not definitive.
+func TestAccountLockIsPerAccountAndBounded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		accounts := &Accounts{results: make(map[string]*accountResult), OperationTimeout: time.Second}
+		defer accounts.Stop()
+		unlock, err := accounts.lock(context.Background(), "a")
+		require.NoError(t, err)
+		other, err := accounts.lock(context.Background(), "b")
+		require.NoError(t, err, "another account is not blocked")
+		other()
+		_, err = accounts.lock(context.Background(), "a")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.NotErrorIs(t, err, ErrCongested, "a lock timeout must not be treated as definitive")
+		unlock()
+		again, err := accounts.lock(context.Background(), "a")
+		require.NoError(t, err)
+		again()
+		accounts.mu.Lock()
+		require.Empty(t, accounts.locks, "idle locks are released")
+		accounts.mu.Unlock()
+	})
 }
 
 func TestAccountCacheReplacementAndShutdownCancelTimers(t *testing.T) {

@@ -18,10 +18,15 @@ var (
 	ErrExpired  = errors.New("charging invocation is outside the retry window")
 	ErrCapacity = errors.New("charging replay cache is full")
 	ErrStopped  = errors.New("charging request cache is stopped")
+	// ErrCongested reports that an operation was refused before it changed any
+	// account. The same invocation can be processed again from the beginning.
+	ErrCongested = errors.New("charging backend congested")
 )
 
 // ReplayWindow exceeds SMF's bounded retry budget. Account results live longer
 // than both request replay and uncertain settlement; expired debits are rejected.
+// AccountReplayWindow and MaxAccountResults are only defaults: the ABMF derives
+// its window from the configured CHF retry retention (AccountWindowFor).
 const (
 	ReplayWindow = 5 * time.Minute
 	// Covers the current SMF nominal retry budget: 4*5s + 2s + 4s + 8s = 34s.
@@ -30,7 +35,24 @@ const (
 	MaxCachedRequests   = 4096
 	MaxReplayBytes      = 32 << 20
 	MaxAccountResults   = 16384
+	// MinRetryRetention keeps an uncertain invocation alive past the first SMF
+	// retry; a bare YAML number such as 60 would otherwise mean 60ns.
+	MinRetryRetention = 10 * time.Second
+	// AccountWindowMargin covers settlement time between an account request's
+	// issue time and the first uncertain result of its invocation.
+	AccountWindowMargin = time.Minute
 )
+
+// AccountWindowFor is how long the ABMF keeps account results and accepts an
+// account request after its issue time. The CHF retries an uncertain
+// invocation only within retention, so older results are never needed again;
+// older requests are rejected, so eviction cannot cause a second debit.
+func AccountWindowFor(retention time.Duration) time.Duration {
+	if retention <= 0 {
+		retention = UncertainTimeout
+	}
+	return retention + AccountWindowMargin
+}
 
 const (
 	Retired    = "retired"
@@ -186,6 +208,25 @@ func (c *RequestCache) Finish(record *Record, result Result, state string) {
 // Fail starts a one-shot timer on the first uncertain result. A retry keeps
 // that deadline; after expiry, another failure is retired asynchronously because
 // the caller can still hold the UE lock needed by onExpired.
+// Abort forgets an invocation that was refused before any accounting effect.
+// Unlike a rejection, nothing is replayed: a retry of the same invocation is
+// processed again from the beginning.
+func (c *RequestCache) Abort(record *Record) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	entry := c.records[record.ID]
+	if entry == nil || entry.record.State == Retired {
+		return
+	}
+	c.remove(record.ID)
+	if c.active[record.Session] == record.ID {
+		delete(c.active, record.Session)
+	}
+}
+
 func (c *RequestCache) Fail(record *Record, onExpired func(Record)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
