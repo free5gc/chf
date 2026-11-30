@@ -3,6 +3,7 @@ package charging
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math"
 	"strconv"
 	"sync"
@@ -345,5 +346,37 @@ func TestAccountCacheReplacementAndShutdownCancelTimers(t *testing.T) {
 		require.Empty(t, accounts.results)
 		_, err := accounts.Apply(context.Background(), accountRequest())
 		require.ErrorIs(t, err, ErrStopped, "shutdown must reject operations before touching MongoDB")
+	})
+}
+
+// Y4: a request that passed the window check but waited for the account lock
+// until its result expired must not run as a new debit.
+func TestAccountWindowIsCheckedAfterLockWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		window := 30 * time.Second
+		accounts := &Accounts{results: make(map[string]*accountResult), ReplayWindow: window,
+			OperationTimeout: time.Minute}
+		defer accounts.Stop()
+		request := accountRequest()
+		subscriber, id, fingerprint, err := accountIdentity(request)
+		require.NoError(t, err)
+		accounts.mu.Lock()
+		accounts.cacheResult(id, &accountResult{fingerprint: fingerprint, err: ErrPending,
+			expires: time.Now().Add(window)})
+		accounts.mu.Unlock()
+		time.Sleep(window - time.Second)
+		unlock, err := accounts.lock(context.Background(),
+			fmt.Sprintf("%s\x00%d", subscriber, request.MultipleServicesCreditControl.RatingGroup))
+		require.NoError(t, err)
+		done := make(chan error, 1)
+		go func() {
+			_, applyErr := accounts.Apply(context.Background(), request)
+			done <- applyErr
+		}()
+		synctest.Wait()
+		time.Sleep(2 * time.Second) // the cached result expires while Apply waits
+		synctest.Wait()
+		unlock()
+		require.ErrorIs(t, <-done, ErrExpired)
 	})
 }

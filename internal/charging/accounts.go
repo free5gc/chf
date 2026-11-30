@@ -243,6 +243,12 @@ func (a *Accounts) Apply(
 		a.mu.Unlock()
 		return nil, ErrStopped
 	}
+	// Check again after waiting for the lock, under the mutex the expiry timer
+	// also takes: a result evicted during the wait must not allow a new debit.
+	if !time.Now().Before(stamp.Add(window)) {
+		a.mu.Unlock()
+		return nil, ErrExpired
+	}
 	if previous, ok := a.results[id]; ok {
 		a.mu.Unlock()
 		if previous.fingerprint != fingerprint {
