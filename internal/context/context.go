@@ -36,7 +36,6 @@ type CHFContext struct {
 	RegisterIPv4              string
 	SBIPort                   int
 	NfService                 map[models.Nrf_NFMgmt_ServiceName]models.Nrf_NFMgmt_NFService
-	RecordSequenceNumber      map[string]int64
 	LocalRecordSequenceNumber uint64
 	NrfUri                    string
 	NrfCertPem                string
