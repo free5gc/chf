@@ -86,8 +86,11 @@ type Configuration struct {
 	ReserveQuotaRatio   int32          `yaml:"reserveQuotaRatio,omitempty" valid:"optional"`
 	VolumeThresholdRate float32        `yaml:"volumeThresholdRate,omitempty" valid:"optional"`
 	QuotaValidityTime   int32          `yaml:"quotaValidityTime,omitempty" valid:"optional"`
-	// Cover the consumer's complete retry budget, including timeouts and backoff.
-	// Omitted/zero uses 60s; for the current SMF the nominal budget is 34s.
+	// How long an invocation with an uncertain account result stays resumable
+	// by a retransmission with the same sequence number; afterwards its CDR is
+	// closed as an abnormal release. It MUST be smaller than the SMF's charging
+	// retry budget (default 70s), during which the SMF keeps retransmitting the
+	// same request after 5xx/503. Omitted/zero uses 60s.
 	// Write a duration with its unit (for example 60s): a bare number is
 	// nanoseconds and is rejected by the 10s lower bound.
 	ChargingRetryRetention time.Duration `yaml:"chargingRetryRetention,omitempty" valid:"optional"`

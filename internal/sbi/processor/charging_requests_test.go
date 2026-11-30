@@ -352,6 +352,41 @@ func TestChargingAbandonedUpdateRetiresResourceAndRejectsLateRetry(t *testing.T)
 	})
 }
 
+// X1: the SMF retransmits the same invocation until its retry budget, which
+// exceeds the CHF retention. A retransmission late in the window must still
+// resume the invocation without a second debit; after retention it cannot.
+func TestChargingRetryLateInRetentionResumesInvocation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p, request, ref := chargingRequestSession(t)
+		calls := countAccountCalls(p)
+		original := p.accountDebit
+		lost := true
+		p.accountDebit = func(ue *chf_context.ChfUe, account *charging_datatype.AccountDebitRequest) (
+			*charging_datatype.AccountDebitResponse, error,
+		) {
+			response, err := original(ue, account)
+			if lost {
+				return nil, errors.New("account reply lost after debit")
+			}
+			return response, err
+		}
+		_, problem := p.ChargingDataUpdate(request, ref)
+		require.NotNil(t, problem)
+		require.Equal(t, int32(http.StatusInternalServerError), problem.Status)
+		lost = false
+		time.Sleep(50 * time.Second)
+		synctest.Wait()
+		request.RetransmissionIndicator = true
+		_, problem = p.ChargingDataUpdate(request, ref)
+		require.Nil(t, problem, "a same-seq retransmission within retention resumes")
+		require.Equal(t, int32(2), calls.Load(), "the resumed step re-sends the same ABMF operation")
+		next := request
+		next.RetransmissionIndicator = false
+		next.InvocationSequenceNumber++
+		require.Nil(t, p.ChargingDataRelease(next, ref), "the fence is released after the resume")
+	})
+}
+
 func TestChargingRetryRunningAtExpiryFinishesBeforeCleanup(t *testing.T) {
 	for _, outcome := range []string{"success", "failure"} {
 		t.Run(outcome, func(t *testing.T) {

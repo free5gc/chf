@@ -23,13 +23,21 @@ var (
 	ErrCongested = errors.New("charging backend congested")
 )
 
-// ReplayWindow exceeds SMF's bounded retry budget. Account results live longer
+// Timing contract with the SMF: after an uncertain (5xx) answer the SMF keeps
+// retransmitting the same frozen request, with the same invocation sequence
+// number, until its charging retry budget (default 70s) runs out. The CHF keeps
+// the invocation resumable for RetryRetention (default 60s) from the first
+// uncertain result, then closes the CDR as an abnormal release. RetryRetention
+// must therefore stay below the SMF budget; otherwise the SMF gives up first and
+// its later invocations are fenced (503) until retention expires.
+//
+// ReplayWindow exceeds that retry budget. Account results live longer
 // than both request replay and uncertain settlement; expired debits are rejected.
 // AccountReplayWindow and MaxAccountResults are only defaults: the ABMF derives
 // its window from the configured CHF retry retention (AccountWindowFor).
 const (
 	ReplayWindow = 5 * time.Minute
-	// Covers the current SMF nominal retry budget: 4*5s + 2s + 4s + 8s = 34s.
+	// Default RetryRetention; below the SMF's default 70s charging retry budget.
 	UncertainTimeout    = time.Minute
 	AccountReplayWindow = 10 * time.Minute
 	MaxCachedRequests   = 4096
@@ -112,7 +120,8 @@ type cachedRequest struct {
 // Failed requests retain their original steps; only the same invocation can retry them.
 type RequestCache struct {
 	// RetryRetention starts on the first uncertain result. Zero uses UncertainTimeout.
-	// Configure this before serving requests to cover the consumer's full retry budget.
+	// Configure this before serving requests; it must be shorter than the
+	// consumer's retry budget for the same invocation (see the contract above).
 	RetryRetention time.Duration
 	mu             sync.Mutex
 	closed         bool
