@@ -175,6 +175,32 @@ func Login() error {
 
 func SendCDR(supi string) error {
 	logger.CfgLog.Debugln("SendCDR:", supi)
+	fileName := buildCdrFileName(supi)
+	if err := sendFile("/tmp/"+fileName, fileName); err != nil {
+		return err
+	}
+	logger.CgfLog.Infof("SendCDR success: %+v", supi)
+	return nil
+}
+
+// SendSetAsideCDR uploads a CDR file the CHF moved aside (corrupt or full)
+// under its own name, then removes the local copy. Without a CGF the file is
+// kept and removed when the CGF terminates.
+func SendSetAsideCDR(path string) error {
+	if !CGFEnable {
+		return nil
+	}
+	if err := sendFile(path, filepath.Base(path)); err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	logger.CgfLog.Infof("Uploaded set-aside CDR file %s", path)
+	return nil
+}
+
+func sendFile(localPath, fileName string) error {
 	if !CGFEnable {
 		logger.CfgLog.Warningln("CGF Not enable: SendCDR() didn't do anything.")
 		return nil
@@ -200,8 +226,7 @@ func SendCDR(supi string) error {
 	cgf.connMutex.Lock()
 	defer cgf.connMutex.Unlock()
 
-	fileName := buildCdrFileName(supi)
-	cdrFile, err := os.Open("/tmp/" + fileName)
+	cdrFile, err := os.Open(localPath)
 	if err != nil {
 		return err
 	}
@@ -243,7 +268,6 @@ func SendCDR(supi string) error {
 		logger.CgfLog.Warningln("File upload failed.")
 		return fmt.Errorf("sendCDR failed: %+v", err)
 	}
-	logger.CgfLog.Infof("SendCDR success: %+v", supi)
 	return nil
 }
 
@@ -306,9 +330,14 @@ func (f *Cgf) Terminate() {
 	} else {
 		cdrFilePath = factory.ChfConfig.Configuration.Cgf.CdrFilePath
 	}
-	files, err := filepath.Glob(cdrFilePath + "/*.cdr")
-	if err != nil {
-		logger.CgfLog.Warnln("no CDR file")
+	var files []string
+	// Include files the CHF set aside (corrupt or full) and did not upload.
+	for _, pattern := range []string{"/*.cdr", "/*.cdr.corrupt-*", "/*.cdr.full-*"} {
+		matched, err := filepath.Glob(cdrFilePath + pattern)
+		if err != nil {
+			logger.CgfLog.Warnln("no CDR file")
+		}
+		files = append(files, matched...)
 	}
 
 	for _, file := range files {

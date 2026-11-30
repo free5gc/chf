@@ -354,15 +354,17 @@ func TestAccountCacheReplacementAndShutdownCancelTimers(t *testing.T) {
 func TestAccountWindowIsCheckedAfterLockWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		window := 30 * time.Second
-		accounts := &Accounts{results: make(map[string]*accountResult), ReplayWindow: window,
-			OperationTimeout: time.Minute}
+		accounts := &Accounts{
+			results: make(map[string]*accountResult), ReplayWindow: window, OperationTimeout: time.Minute,
+		}
 		defer accounts.Stop()
 		request := accountRequest()
 		subscriber, id, fingerprint, err := accountIdentity(request)
 		require.NoError(t, err)
 		accounts.mu.Lock()
-		accounts.cacheResult(id, &accountResult{fingerprint: fingerprint, err: ErrPending,
-			expires: time.Now().Add(window)})
+		accounts.cacheResult(id, &accountResult{
+			fingerprint: fingerprint, err: ErrPending, expires: time.Now().Add(window),
+		})
 		accounts.mu.Unlock()
 		time.Sleep(window - time.Second)
 		unlock, err := accounts.lock(context.Background(),

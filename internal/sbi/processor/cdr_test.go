@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"encoding/binary"
 	"math"
 	"os"
 	"path/filepath"
@@ -206,4 +207,25 @@ func TestCDRAppendsAfterHistoryWithoutDecodingIt(t *testing.T) {
 	require.Equal(t, history[cdrFileHeaderLength:], after[cdrFileHeaderLength:len(history)],
 		"existing records are not rewritten")
 	require.Len(t, decodeCDRFile(t, name), 2)
+}
+
+// Y5: a CDR file moved away or deleted while the CHF runs must not be
+// written at the old offset (leaving a zero-filled hole and no header).
+func TestCDRFileRemovedWhileRunningIsRecreated(t *testing.T) {
+	p, request, ref := chargingRequestSession(t)
+	ue, _ := chf_context.GetSelf().ChfUeFindBySupi(request.SubscriberIdentifier)
+	name := buildCdrFileName(ue.Supi)
+	_, problem := p.ChargingDataUpdate(request, ref)
+	require.Nil(t, problem)
+	require.True(t, ue.CDRFile.Known)
+	require.NoError(t, os.Remove(name))
+
+	request.InvocationSequenceNumber++
+	_, problem = p.ChargingDataUpdate(request, ref)
+	require.Nil(t, problem)
+	content, err := os.ReadFile(name)
+	require.NoError(t, err)
+	require.EqualValues(t, len(content), binary.BigEndian.Uint32(content[cdrFileLengthOffset:]),
+		"the header describes the whole recreated file")
+	require.Len(t, decodeCDRFile(t, name), 1)
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/free5gc/chf/cdr/cdrConvert"
 	"github.com/free5gc/chf/cdr/cdrFile"
 	"github.com/free5gc/chf/cdr/cdrType"
+	"github.com/free5gc/chf/internal/cgf"
 	"github.com/free5gc/chf/internal/charging"
 	chf_context "github.com/free5gc/chf/internal/context"
 	"github.com/free5gc/chf/internal/logger"
@@ -382,6 +383,12 @@ func setAsideCDRFile(name, reason string) error {
 		return err
 	}
 	logger.ChargingdataPostLog.Warnf("Local CDR file %s moved to %s (%s)", name, aside, reason)
+	// Deliver it to the billing domain without holding the UE lock.
+	go func() {
+		if err := cgf.SendSetAsideCDR(aside); err != nil {
+			logger.ChargingdataPostLog.Errorf("Upload set-aside CDR file %s: %v", aside, err)
+		}
+	}()
 	return nil
 }
 
@@ -426,6 +433,19 @@ func writeCDRFile(state *charging.CDRFileState, ueid string, closed, current []*
 		file = opened
 		*state = charging.CDRFileState{Known: true}
 		return nil
+	}
+	if state.Known {
+		// The file can be moved, deleted or truncated while the CHF runs
+		// (collector, tmp cleanup). Never write past its end into a hole.
+		info, statErr := file.Stat()
+		if statErr != nil {
+			return statErr
+		}
+		if info.Size() < state.End {
+			logger.ChargingdataPostLog.Warnf("Local CDR file %s shrank to %d bytes (expected %d); rereading it",
+				name, info.Size(), state.End)
+			*state = charging.CDRFileState{}
+		}
 	}
 	if !state.Known {
 		read, readErr := readCDRFileState(file)
