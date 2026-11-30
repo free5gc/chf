@@ -104,7 +104,7 @@ func TestChargingRequestInProgressBlocksConcurrentOperations(t *testing.T) {
 	_, problem := p.ChargingDataUpdate(request, ref)
 	require.NotNil(t, problem)
 	require.Equal(t, int32(http.StatusServiceUnavailable), problem.Status)
-	require.Empty(t, problem.Cause)
+	require.Equal(t, "NF_CONGESTION", problem.Cause, "TS 32.291 5.2.2.4 step 2b: a 5xx carries a cause")
 	request.InvocationSequenceNumber++
 	require.NotNil(t, p.ChargingDataRelease(request, ref))
 	require.Equal(t, int32(1), calls.Load())
@@ -701,4 +701,48 @@ func TestChargingCreditOnlyRequestAfterAbandonedUpdateIsGranted(t *testing.T) {
 	response, problem = p.ChargingDataUpdate(request, ref)
 	require.Nil(t, problem)
 	require.Empty(t, response.MultipleUnitInformation)
+}
+
+// TS 29.500 Table 5.2.7.2-1 NOTE 1: MANDATORY_IE_INCORRECT / MISSING carry
+// invalidParams; TS 32.291 Table 6.1.7.3-1: an unknown subscriber is USER_UNKNOWN.
+func TestChargingRequestErrorsFollowSBICauses(t *testing.T) {
+	p, request, ref := chargingRequestSession(t)
+	for _, tc := range []struct {
+		name    string
+		ref     string
+		change  func(*models.Chf_ConvCharging_ChargingDataRequest)
+		cause   string
+		pointer string
+	}{
+		{"missing subscriber", ref, func(r *models.Chf_ConvCharging_ChargingDataRequest) {
+			r.SubscriberIdentifier = ""
+		}, "MANDATORY_IE_MISSING", "/subscriberIdentifier"},
+		{"negative sequence", ref, func(r *models.Chf_ConvCharging_ChargingDataRequest) {
+			r.InvocationSequenceNumber = -1
+		}, "MANDATORY_IE_INCORRECT", "/invocationSequenceNumber"},
+		{"inconsistent UPFID", ref, func(r *models.Chf_ConvCharging_ChargingDataRequest) {
+			named := onlineQuotaUsage("upf-a", 1, false)
+			unnamed := onlineQuotaUsage("", 1, false)
+			r.MultipleUnitUsage = []models.Chf_ConvCharging_MultipleUnitUsage{named, unnamed}
+		}, "MANDATORY_IE_INCORRECT", "/multipleUnitUsage/1/uPFID"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := request
+			tc.change(&req)
+			_, problem := p.ChargingDataUpdate(req, tc.ref)
+			require.NotNil(t, problem)
+			require.Equal(t, int32(http.StatusBadRequest), problem.Status)
+			require.Equal(t, tc.cause, problem.Cause)
+			require.Len(t, problem.InvalidParams, 1)
+			require.Equal(t, tc.pointer, problem.InvalidParams[0].Param)
+		})
+	}
+
+	unknown := request
+	unknown.SubscriberIdentifier = "imsi-208930000009999"
+	unknown.InvocationSequenceNumber++
+	problem := p.ChargingDataRelease(unknown, ref)
+	require.NotNil(t, problem)
+	require.Equal(t, int32(http.StatusNotFound), problem.Status)
+	require.Equal(t, "USER_UNKNOWN", problem.Cause)
 }

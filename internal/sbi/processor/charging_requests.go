@@ -30,10 +30,13 @@ func chargingProblem(err error) *models.ProblemDetails {
 			Cause: "NF_CONGESTION", Detail: err.Error(),
 		}
 	}
+	// TS 32.291 5.2.2.3/5.2.2.4 step 2b: a 4xx/5xx carries a cause; the
+	// TS 29.500 common errors apply (6.1.7.3). The invocation is still being
+	// processed or the CHF is stopping: a temporary overload for the consumer.
 	if errors.Is(err, charging.ErrPending) || errors.Is(err, charging.ErrStopped) {
 		return &models.ProblemDetails{
 			Title: http.StatusText(http.StatusServiceUnavailable), Status: http.StatusServiceUnavailable,
-			Detail: err.Error(),
+			Cause: "NF_CONGESTION", Detail: err.Error(),
 		}
 	}
 	return openapi.ProblemDetailsSystemFailure(err.Error())
@@ -47,6 +50,24 @@ func invalidChargingSequence(err error) *models.ProblemDetails {
 		InvalidParams: []models.InvalidParam{
 			{Param: "/invocationSequenceNumber", Reason: err.Error()},
 		},
+	}
+}
+
+// invalidChargingRequest reports the IE at pointer with the TS 29.500
+// "invalidParams" that Table 5.2.7.2-1 NOTE 1 requires for these causes.
+func invalidChargingRequest(cause, pointer, reason string) *models.ProblemDetails {
+	return &models.ProblemDetails{
+		Title: http.StatusText(http.StatusBadRequest), Status: http.StatusBadRequest,
+		Cause: cause, Detail: reason,
+		InvalidParams: []models.InvalidParam{{Param: pointer, Reason: reason}},
+	}
+}
+
+// unknownChargingSubscriber is TS 32.291 Table 6.1.7.3-1 USER_UNKNOWN (404).
+func unknownChargingSubscriber(supi string) *models.ProblemDetails {
+	return &models.ProblemDetails{
+		Title: http.StatusText(http.StatusNotFound), Status: http.StatusNotFound,
+		Cause: "USER_UNKNOWN", Detail: fmt.Sprintf("subscriber %s not found", supi),
 	}
 }
 
@@ -80,8 +101,15 @@ func (p *Processor) sendServiceUsage(ue *chf_context.ChfUe, request *charging_da
 func (p *Processor) beginChargingRequest(
 	data models.Chf_ConvCharging_ChargingDataRequest, ref, operation string,
 ) (*charging.Record, *models.ProblemDetails) {
-	if ref == "" || data.SubscriberIdentifier == "" || data.InvocationSequenceNumber < 0 {
-		return nil, &models.ProblemDetails{Status: http.StatusBadRequest, Cause: "MANDATORY_IE_INCORRECT"}
+	switch {
+	case ref == "":
+		return nil, invalidChargingRequest("MANDATORY_IE_INCORRECT", "chargingDataRef", "empty ChargingDataRef")
+	case data.SubscriberIdentifier == "":
+		return nil, invalidChargingRequest("MANDATORY_IE_MISSING", "/subscriberIdentifier",
+			"subscriberIdentifier is missing")
+	case data.InvocationSequenceNumber < 0:
+		return nil, invalidChargingRequest("MANDATORY_IE_INCORRECT", "/invocationSequenceNumber",
+			"invocationSequenceNumber must not be negative")
 	}
 	canonical := data
 	canonical.RetransmissionIndicator = false
@@ -212,12 +240,11 @@ func validateQuotaOwners(
 	ue *chf_context.ChfUe, data models.Chf_ConvCharging_ChargingDataRequest, ref string,
 ) *models.ProblemDetails {
 	owners := make(map[int32]bool)
+	pointer := "/multipleUnitUsage"
 	check := func(rg int32, named bool) *models.ProblemDetails {
 		if previous, exists := owners[rg]; exists && previous != named {
-			return &models.ProblemDetails{
-				Status: http.StatusBadRequest, Cause: "MANDATORY_IE_INCORRECT",
-				Detail: fmt.Sprintf("UPFID must be consistently present or absent for rating group %d", rg),
-			}
+			return invalidChargingRequest("MANDATORY_IE_INCORRECT", pointer,
+				fmt.Sprintf("UPFID must be consistently present or absent for rating group %d", rg))
 		}
 		owners[rg] = named
 		return nil
@@ -229,7 +256,8 @@ func validateQuotaOwners(
 			}
 		}
 	}
-	for _, usage := range data.MultipleUnitUsage {
+	for i, usage := range data.MultipleUnitUsage {
+		pointer = fmt.Sprintf("/multipleUnitUsage/%d/uPFID", i)
 		for _, units := range usage.UsedUnitContainer {
 			if units.QuotaManagementIndicator == models.Chf_ConvCharging_QuotaManagementIndicator_ONLINE_CHARGING {
 				if problem := check(usage.RatingGroup, usage.UPFID != ""); problem != nil {
@@ -245,7 +273,7 @@ func validateQuotaOwners(
 func (p *Processor) findChargingUE(supi string, record *charging.Record) (*chf_context.ChfUe, *models.ProblemDetails) {
 	ue, ok := chf_context.GetSelf().ChfUeFindBySupi(supi)
 	if !ok {
-		return nil, p.rejectChargingRequest(record, missingChargingSession(record.Session))
+		return nil, p.rejectChargingRequest(record, unknownChargingSubscriber(supi))
 	}
 	return ue, nil
 }
