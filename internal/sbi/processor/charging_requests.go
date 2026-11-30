@@ -348,7 +348,15 @@ func (p *Processor) expireChargingRequest(record charging.Record) {
 			ue.CULock.Lock()
 			if current := ue.Cdr[record.Session]; current != nil {
 				if err = p.CloseCDR(current, false); err == nil {
-					current.ChargingFunctionRecord.CauseForRecClosing.Value = 4 // abnormal release; settlement is not confirmed
+					// abnormal release; settlement is not confirmed
+					current.ChargingFunctionRecord.CauseForRecClosing.Value = cdrCauseAbnormalRelease
+					// Write it as completed history before the resource is retired.
+					if ue.CDRProgress == nil {
+						ue.CDRProgress = make(map[string]charging.CDRProgress)
+					}
+					progress := ue.CDRProgress[record.Session]
+					progress.Closed = true
+					ue.CDRProgress[record.Session] = progress
 					err = p.flushCDRs(ue)
 				}
 				if err != nil {

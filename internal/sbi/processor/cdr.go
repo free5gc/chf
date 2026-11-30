@@ -5,12 +5,9 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"math"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -327,139 +324,161 @@ func (p *Processor) CloseCDR(record *cdrType.CHFRecord, partial bool) error {
 	return nil
 }
 
-// Replace current segments while streaming completed history from the existing
-// CDR output. History is billing output, not a source for restoring runtime state.
-func dumpCdrFile(ueid string, records []*cdrType.CHFRecord) error {
-	pending := make(map[string][]byte, len(records))
-	var order []string
+const (
+	cdrFileHeaderLength = 52
+	// TS 32.297 file header offsets of the file length and the CDR count.
+	cdrFileLengthOffset = 0
+	cdrFileCountOffset  = 18
+)
+
+func encodeCDRs(records []*cdrType.CHFRecord) ([]byte, error) {
+	var out []byte
 	for _, record := range records {
-		id, err := charging.CDRIdentity(record)
-		if err != nil {
-			return err
+		if _, err := charging.CDRIdentity(record); err != nil {
+			return nil, err
 		}
 		body, err := asn.BerMarshalWithParams(record, "explicit,choice")
 		if err != nil {
-			return fmt.Errorf("encode CDR: %w", err)
+			return nil, fmt.Errorf("encode CDR: %w", err)
 		}
 		if len(body) > math.MaxUint16 {
-			return fmt.Errorf("CDR exceeds the record size limit")
+			return nil, fmt.Errorf("CDR exceeds the record size limit")
 		}
 		hdr := cdrFile.CdrHeader{CdrLength: uint16(len(body)), DataRecordFormat: cdrFile.BasicEncodingRules}
-		if _, exists := pending[id]; !exists {
-			order = append(order, id)
-		}
-		pending[id] = append(hdr.Encoding(), body...)
+		out = append(out, hdr.Encoding()...)
+		out = append(out, body...)
 	}
-	name := buildCdrFileName(ueid)
-	temporary, err := os.CreateTemp(filepath.Dir(name), ".chf-cdr-*")
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if closeErr := temporary.Close(); closeErr != nil && !errors.Is(closeErr, os.ErrClosed) {
-			logger.ChargingdataPostLog.Warnf("Close temporary CDR: %v", closeErr)
-		}
-		if removeErr := os.Remove(temporary.Name()); removeErr != nil && !os.IsNotExist(removeErr) {
-			logger.ChargingdataPostLog.Warnf("Remove temporary CDR: %v", removeErr)
-		}
-	}()
-	header := (cdrFile.CdrFileHeader{HeaderLength: 52, FileLength: 52}).Encoding()
-	if _, err = temporary.Write(header); err != nil {
-		return err
-	}
-	var count uint32
-	size := uint64(len(header))
-	writeRecord := func(encoded []byte) error {
-		size += uint64(len(encoded))
-		if size > math.MaxUint32 || count == math.MaxUint32 {
-			return fmt.Errorf("CDR file size limit reached")
-		}
-		if _, writeErr := temporary.Write(encoded); writeErr != nil {
-			return writeErr
-		}
-		count++
-		return nil
-	}
-	if err = copyCDRHistory(name, pending, writeRecord); err != nil {
-		return err
-	}
-	for _, id := range order {
-		if encoded, exists := pending[id]; exists {
-			if err = writeRecord(encoded); err != nil {
-				return err
-			}
-		}
-	}
-	binary.BigEndian.PutUint32(header[0:4], uint32(size))
-	binary.BigEndian.PutUint32(header[18:22], count)
-	if _, err = temporary.WriteAt(header, 0); err != nil {
-		return err
-	}
-	if err = temporary.Close(); err != nil {
-		return err
-	}
-	return os.Rename(temporary.Name(), name)
+	return out, nil
 }
 
-func copyCDRHistory(name string, pending map[string][]byte, writeRecord func([]byte) error) error {
-	previous, err := os.Open(name)
-	if os.IsNotExist(err) {
-		return nil
+// readCDRFileState reads only the fixed header; history is never decoded.
+func readCDRFileState(file *os.File) (charging.CDRFileState, error) {
+	info, err := file.Stat()
+	if err != nil {
+		return charging.CDRFileState{}, err
 	}
+	if info.Size() == 0 {
+		return charging.CDRFileState{Known: true}, nil
+	}
+	header := make([]byte, cdrFileHeaderLength)
+	if _, err = file.ReadAt(header, 0); err != nil {
+		return charging.CDRFileState{}, fmt.Errorf("invalid local CDR file header: %w", err)
+	}
+	length := int64(binary.BigEndian.Uint32(header[cdrFileLengthOffset:]))
+	if binary.BigEndian.Uint32(header[4:8]) != cdrFileHeaderLength || length < cdrFileHeaderLength ||
+		length > info.Size() {
+		return charging.CDRFileState{}, fmt.Errorf("invalid local CDR file header")
+	}
+	return charging.CDRFileState{
+		Known: true, End: length, Count: binary.BigEndian.Uint32(header[cdrFileCountOffset:]),
+	}, nil
+}
+
+// setAsideCDRFile keeps an unusable or full CDR file for the billing domain
+// under another name, so charging continues with a new file.
+func setAsideCDRFile(name, reason string) error {
+	aside := fmt.Sprintf("%s.%s-%d", name, reason, time.Now().UnixNano())
+	if err := os.Rename(name, aside); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	logger.ChargingdataPostLog.Warnf("Local CDR file %s moved to %s (%s)", name, aside, reason)
+	return nil
+}
+
+// writeCDRFile appends closed segments to the subscriber's history and
+// replaces the current segments after it. The work is proportional to the
+// changed segments, not to the history. The header, which readers use to
+// find the records, is updated last; state advances only on success, so a
+// retry after a failure rewrites the same region.
+func writeCDRFile(state *charging.CDRFileState, ueid string, closed, current []*cdrType.CHFRecord) error {
+	closedBytes, err := encodeCDRs(closed)
+	if err != nil {
+		return err
+	}
+	currentBytes, err := encodeCDRs(current)
+	if err != nil {
+		return err
+	}
+	name := buildCdrFileName(ueid)
+	file, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		if closeErr := previous.Close(); closeErr != nil {
-			logger.ChargingdataPostLog.Warnf("Close previous CDR: %v", closeErr)
-		}
-	}()
-	// All local files use this fixed header. Reject corrupt input without replacing
-	// it; only one bounded (uint16 length) CDR is decoded at any time.
-	header := make([]byte, 52)
-	if _, err = io.ReadFull(previous, header); err != nil {
-		return err
-	}
-	if binary.BigEndian.Uint32(header[4:8]) != uint32(len(header)) {
-		return fmt.Errorf("invalid local CDR file header")
-	}
-	count := binary.BigEndian.Uint32(header[18:22])
-	for range count {
-		recordHeader := make([]byte, 4, 5)
-		if _, err = io.ReadFull(previous, recordHeader); err != nil {
-			return err
-		}
-		if recordHeader[2]>>5 == 7 {
-			recordHeader = recordHeader[:5]
-			if _, err = io.ReadFull(previous, recordHeader[4:]); err != nil {
-				return err
+		if file != nil {
+			if closeErr := file.Close(); closeErr != nil {
+				logger.ChargingdataPostLog.Warnf("Close CDR file: %v", closeErr)
 			}
 		}
-		body := make([]byte, int(binary.BigEndian.Uint16(recordHeader[:2])))
-		if _, err = io.ReadFull(previous, body); err != nil {
-			return err
+	}()
+	reopen := func(reason string) error {
+		if closeErr := file.Close(); closeErr != nil {
+			logger.ChargingdataPostLog.Warnf("Close CDR file: %v", closeErr)
 		}
-		var record cdrType.CHFRecord
-		if err = asn.UnmarshalWithParams(body, &record, "explicit,choice"); err != nil {
-			return fmt.Errorf("decode previous CDR: %w", err)
+		file = nil
+		if asideErr := setAsideCDRFile(name, reason); asideErr != nil {
+			return asideErr
 		}
-		id, identityErr := charging.CDRIdentity(&record)
-		if identityErr != nil {
-			return identityErr
+		opened, openErr := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+		if openErr != nil {
+			return openErr
 		}
-		encoded := append(recordHeader, body...)
-		if replacement, exists := pending[id]; exists {
-			encoded = replacement
-			delete(pending, id)
+		file = opened
+		*state = charging.CDRFileState{Known: true}
+		return nil
+	}
+	if !state.Known {
+		read, readErr := readCDRFileState(file)
+		if readErr != nil {
+			logger.ChargingdataPostLog.Errorf("Local CDR file %s: %v", name, readErr)
+			if err = reopen("corrupt"); err != nil {
+				return err
+			}
+		} else {
+			*state = read
 		}
-		if err = writeRecord(encoded); err != nil {
+	}
+	records := uint64(len(closed) + len(current))
+	if state.End+int64(len(closedBytes)+len(currentBytes)) > math.MaxUint32 ||
+		uint64(state.Count)+records > math.MaxUint32 {
+		if err = reopen("full"); err != nil {
 			return err
 		}
 	}
-	var trailing [1]byte
-	if n, readErr := previous.Read(trailing[:]); n != 0 || readErr != io.EOF {
-		return fmt.Errorf("invalid trailing CDR data")
+	next := *state
+	if next.End == 0 {
+		header := (cdrFile.CdrFileHeader{
+			HeaderLength: cdrFileHeaderLength, FileLength: cdrFileHeaderLength,
+		}).Encoding()
+		if _, err = file.WriteAt(header, 0); err != nil {
+			return err
+		}
+		next.End = cdrFileHeaderLength
 	}
+	if _, err = file.WriteAt(append(closedBytes, currentBytes...), next.End); err != nil {
+		return err
+	}
+	length := next.End + int64(len(closedBytes)+len(currentBytes))
+	var field [4]byte
+	binary.BigEndian.PutUint32(field[:], next.Count+uint32(records))
+	if _, err = file.WriteAt(field[:], cdrFileCountOffset); err != nil {
+		return err
+	}
+	binary.BigEndian.PutUint32(field[:], uint32(length))
+	if _, err = file.WriteAt(field[:], cdrFileLengthOffset); err != nil {
+		return err
+	}
+	if err = file.Truncate(length); err != nil {
+		return err
+	}
+	err = file.Close()
+	file = nil
+	if err != nil {
+		return err
+	}
+	next.End += int64(len(closedBytes))
+	next.Count += uint32(len(closed))
+	*state = next
 	return nil
 }
 
@@ -676,22 +695,37 @@ func mergeCDRRecords(ue *chf_context.ChfUe, records []*cdrType.CHFRecord) error 
 	return nil
 }
 
-func (p *Processor) writeCDRs(subscriber string, records []*cdrType.CHFRecord) error {
-	if p.cdrWriter != nil {
-		return p.cdrWriter(subscriber, records)
+// splitCDRs separates segments that will never change again from the current
+// segments of live resources.
+func splitCDRs(ue *chf_context.ChfUe) (closed, current []*cdrType.CHFRecord) {
+	for _, record := range ue.Records {
+		ref := ""
+		if record != nil && record.ChargingFunctionRecord != nil &&
+			record.ChargingFunctionRecord.ChargingSessionIdentifier != nil {
+			ref = string(record.ChargingFunctionRecord.ChargingSessionIdentifier.Value)
+		}
+		if ue.Cdr[ref] == record && !ue.CDRProgress[ref].Closed {
+			current = append(current, record)
+		} else {
+			closed = append(closed, record)
+		}
 	}
-	return dumpCdrFile(subscriber, records)
+	return closed, current
 }
 
 func (p *Processor) flushCDRs(ue *chf_context.ChfUe) error {
-	if err := p.writeCDRs(ue.Supi, ue.Records); err != nil {
+	closed, current := splitCDRs(ue)
+	var err error
+	if p.cdrWriter != nil {
+		err = p.cdrWriter(ue.Supi, ue.Records)
+	} else {
+		err = writeCDRFile(&ue.CDRFile, ue.Supi, closed, current)
+	}
+	if err != nil {
 		return err
 	}
 	// Closed segments are already in the CDR output. Keep only the current
 	// segment of each live resource, never the subscriber's entire history.
-	ue.Records = nil
-	for _, current := range ue.Cdr {
-		ue.Records = append(ue.Records, current)
-	}
+	ue.Records = current
 	return nil
 }

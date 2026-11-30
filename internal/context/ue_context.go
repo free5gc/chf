@@ -41,6 +41,8 @@ type ChfUe struct {
 	RatingChan    chan *diam.Message
 	RateSessionId uint32
 	Records       []*cdrType.CHFRecord
+	// CDRFile tracks the local CDR file; guarded by CULock.
+	CDRFile charging.CDRFileState
 
 	// lock
 	Cdr    map[string]*cdrType.CHFRecord

@@ -31,7 +31,7 @@ func TestCDRFileUsesBoundedNameForLongSubscriber(t *testing.T) {
 		}
 	})
 
-	err := dumpCdrFile(ueid, nil)
+	err := writeCDRFile(&charging.CDRFileState{}, ueid, nil, nil)
 	require.NoError(t, err)
 
 	_, err = os.Stat(fileName)
@@ -89,7 +89,8 @@ func TestCDRRolloverPreservesUsageAndRejectsOversizedSingleEntry(t *testing.T) {
 		require.NoError(t, encodeErr)
 		require.LessOrEqual(t, len(encoded), math.MaxUint16)
 	}
-	require.NoError(t, dumpCdrFile(ue.Supi, records))
+	var fileState charging.CDRFileState
+	require.NoError(t, writeCDRFile(&fileState, ue.Supi, records, nil))
 	before, err := os.ReadFile(buildCdrFileName(ue.Supi))
 	require.NoError(t, err)
 	request.MultipleUnitUsage = []models.Chf_ConvCharging_MultipleUnitUsage{
@@ -99,11 +100,11 @@ func TestCDRRolloverPreservesUsageAndRejectsOversizedSingleEntry(t *testing.T) {
 		state, request, chargingUpdateOperation, false, false, stamp)
 	require.Error(t, err)
 	require.Empty(t, state.Current.ChargingFunctionRecord.ListOfMultipleUnitUsage)
-	err = dumpCdrFile(ue.Supi, []*cdrType.CHFRecord{nil})
+	err = writeCDRFile(&fileState, ue.Supi, nil, []*cdrType.CHFRecord{nil})
 	require.Error(t, err)
 	after, err := os.ReadFile(buildCdrFileName(ue.Supi))
 	require.NoError(t, err)
-	require.Equal(t, before, after, "a failed replacement preserves the previous output")
+	require.Equal(t, before, after, "a failed write preserves the previous output")
 }
 
 func TestCDRHistorySurvivesCompactionReleaseAndNewResource(t *testing.T) {
@@ -129,11 +130,20 @@ func TestCDRHistorySurvivesCompactionReleaseAndNewResource(t *testing.T) {
 	nextRef := ref + "-new"
 	nextCDR, err := p.OpenCDR(request, nextUE, nextRef, false)
 	require.NoError(t, err)
-	require.NoError(t, dumpCdrFile(ue.Supi, []*cdrType.CHFRecord{nextCDR}))
+	require.NoError(t, writeCDRFile(&nextUE.CDRFile, ue.Supi, nil, []*cdrType.CHFRecord{nextCDR}))
 	// Retrying an identical write must replace its segment, not append a duplicate.
-	require.NoError(t, dumpCdrFile(ue.Supi, []*cdrType.CHFRecord{nextCDR}))
+	require.NoError(t, writeCDRFile(&nextUE.CDRFile, ue.Supi, nil, []*cdrType.CHFRecord{nextCDR}))
+	records := decodeCDRFile(t, buildCdrFileName(ue.Supi))
+	require.Greater(t, len(records), 2, "the test must exercise CDR rollover")
+	volume, entries := cdrUsageTotals(records)
+	require.Equal(t, int64(25), volume)
+	require.Equal(t, 25, entries)
+}
+
+func decodeCDRFile(t *testing.T, name string) []*cdrType.CHFRecord {
+	t.Helper()
 	var file cdrFile.CDRFile
-	file.Decoding(buildCdrFileName(ue.Supi))
+	file.Decoding(name)
 	var records []*cdrType.CHFRecord
 	ids := make(map[string]bool)
 	for _, encoded := range file.CdrList {
@@ -145,14 +155,55 @@ func TestCDRHistorySurvivesCompactionReleaseAndNewResource(t *testing.T) {
 		ids[id] = true
 		records = append(records, &record)
 	}
-	require.Greater(t, len(records), 2, "the test must exercise CDR rollover")
-	volume, entries := cdrUsageTotals(records)
-	require.Equal(t, int64(25), volume)
-	require.Equal(t, 25, entries)
-	// A truncated previous file must be preserved on failure, never silently reset.
-	require.NoError(t, os.WriteFile(buildCdrFileName(ue.Supi), []byte("truncated"), 0o600))
-	require.Error(t, dumpCdrFile(ue.Supi, []*cdrType.CHFRecord{nextCDR}))
-	remaining, err := os.ReadFile(buildCdrFileName(ue.Supi))
+	return records
+}
+
+// C5: a corrupted CDR file must not block charging. It is kept aside for the
+// billing domain and a new file is started; the history is never decoded.
+func TestCDRCorruptFileIsSetAsideAndChargingContinues(t *testing.T) {
+	p, request, ref := chargingRequestSession(t)
+	ue, _ := chf_context.GetSelf().ChfUeFindBySupi(request.SubscriberIdentifier)
+	name := buildCdrFileName(ue.Supi)
+	t.Cleanup(func() {
+		aside, globErr := filepath.Glob(name + ".corrupt-*")
+		require.NoError(t, globErr)
+		for _, path := range aside {
+			require.NoError(t, os.Remove(path))
+		}
+	})
+	require.NoError(t, os.WriteFile(name, []byte("truncated"), 0o600))
+	ue.CDRFile = charging.CDRFileState{}
+	_, problem := p.ChargingDataUpdate(request, ref)
+	require.Nil(t, problem)
+	aside, err := filepath.Glob(name + ".corrupt-*")
 	require.NoError(t, err)
-	require.Equal(t, "truncated", string(remaining))
+	require.Len(t, aside, 1)
+	preserved, err := os.ReadFile(aside[0])
+	require.NoError(t, err)
+	require.Equal(t, "truncated", string(preserved))
+	require.Len(t, decodeCDRFile(t, name), 1)
+}
+
+// History written by an earlier UE context is kept as-is: a new context only
+// reads the header, then appends after it.
+func TestCDRAppendsAfterHistoryWithoutDecodingIt(t *testing.T) {
+	p, request, ref := chargingRequestSession(t)
+	ue, _ := chf_context.GetSelf().ChfUeFindBySupi(request.SubscriberIdentifier)
+	name := buildCdrFileName(ue.Supi)
+	require.Nil(t, p.ChargingDataRelease(request, ref))
+	history, err := os.ReadFile(name)
+	require.NoError(t, err)
+	require.Len(t, decodeCDRFile(t, name), 1)
+	// Bytes after the header-described history are not part of the file.
+	require.NoError(t, os.WriteFile(name, append(history, []byte("stale")...), 0o600))
+
+	nextUE := &chf_context.ChfUe{Supi: ue.Supi, Cdr: make(map[string]*cdrType.CHFRecord)}
+	nextCDR, err := p.OpenCDR(request, nextUE, ref+"-new", false)
+	require.NoError(t, err)
+	require.NoError(t, writeCDRFile(&nextUE.CDRFile, ue.Supi, nil, []*cdrType.CHFRecord{nextCDR}))
+	after, err := os.ReadFile(name)
+	require.NoError(t, err)
+	require.Equal(t, history[cdrFileHeaderLength:], after[cdrFileHeaderLength:len(history)],
+		"existing records are not rewritten")
+	require.Len(t, decodeCDRFile(t, name), 2)
 }
