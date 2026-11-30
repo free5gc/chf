@@ -77,7 +77,7 @@ func TestCDRRolloverPreservesUsageAndRejectsOversizedSingleEntry(t *testing.T) {
 		request.MultipleUnitUsage = append(request.MultipleUnitUsage, usage)
 	}
 	stamp := time.Now().UTC()
-	change, err := p.prepareCDRChange(state, request, chargingUpdateOperation, false, stamp)
+	change, err := p.prepareCDRChange(state, request, chargingUpdateOperation, false, false, stamp)
 	require.NoError(t, err)
 	require.NotEmpty(t, change.Closed)
 	records := append(change.Closed, change.After.Current)
@@ -96,7 +96,7 @@ func TestCDRRolloverPreservesUsageAndRejectsOversizedSingleEntry(t *testing.T) {
 		onlineQuotaUsage(strings.Repeat("u", 70000), 1, false),
 	}
 	_, err = p.prepareCDRChange(
-		state, request, chargingUpdateOperation, false, stamp)
+		state, request, chargingUpdateOperation, false, false, stamp)
 	require.Error(t, err)
 	require.Empty(t, state.Current.ChargingFunctionRecord.ListOfMultipleUnitUsage)
 	err = dumpCdrFile(ue.Supi, []*cdrType.CHFRecord{nil})

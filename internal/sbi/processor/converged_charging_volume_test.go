@@ -250,6 +250,6 @@ func (f *volumeTestFunctions) reserve(
 	request models.Chf_ConvCharging_ChargingDataRequest,
 ) ([]models.Chf_ConvCharging_MultipleUnitInformation, error) {
 	p := &Processor{accountDebit: f.debit, serviceUsage: f.rate}
-	info, _, err := p.sessionChargingReservation(request, volumeTestRef, nil)
+	info, _, err := p.sessionChargingReservation(request, volumeTestRef, nil, nil)
 	return info, err
 }

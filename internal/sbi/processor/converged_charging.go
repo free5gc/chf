@@ -3,6 +3,7 @@ package processor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/bits"
@@ -379,7 +380,7 @@ func (p *Processor) ChargingDataUpdate(
 		return nil, p.failChargingRequest(record, reservationErr)
 	}
 
-	if err := p.applyChargingCDR(ue, record, partialRecord); err != nil {
+	if err := p.applyChargingCDR(ue, record, partialRecord, false); err != nil {
 		return nil, p.failChargingRequest(record, err)
 	}
 
@@ -438,16 +439,27 @@ func (p *Processor) ChargingDataRelease(
 		return problem
 	}
 	applyPendingRecharges(ue, record)
-	if _, _, err := p.sessionChargingReservation(chargingData, chargingSessionId, record); err != nil {
+	var missing []int32
+	if _, _, err := p.sessionChargingReservation(chargingData, chargingSessionId, record, &missing); err != nil {
 		return p.failChargingRequest(record, err)
 	}
 
-	if err := p.applyChargingCDR(ue, record, false); err != nil {
+	// TS 32.290 5.5.3: the session ends regardless. Settle and close what can be
+	// settled; rating groups without data are reported as an abnormal release.
+	if err := p.applyChargingCDR(ue, record, false, len(missing) > 0); err != nil {
 		return p.failChargingRequest(record, err)
 	}
 
 	if err := cgf.SendCDR(chargingData.SubscriberIdentifier); err != nil {
 		logger.ChargingdataPostLog.Errorf("Send final CDR (local output retained): %v", err)
+	}
+	if len(missing) > 0 {
+		// Final: the resource is closed, so a retry replays this answer.
+		problem = p.rejectChargingRequest(record, chargingFailed(fmt.Errorf(
+			"%w: rating groups %v were not settled; other usage was settled and the CDR closed",
+			charging.ErrChargingDataNotFound, missing)))
+		retireChargingResource(ue, chargingSessionId)
+		return problem
 	}
 	p.requests.Finish(record, charging.Result{Status: http.StatusNoContent}, charging.Succeeded)
 	retireChargingResource(ue, chargingSessionId)
@@ -460,7 +472,7 @@ func (p *Processor) BuildOnlineChargingDataCreateResopone(
 	logger.ChargingdataPostLog.Info("In Build Online Charging Data Create Resopone")
 	ue.NotifyUri = chargingData.NotifyUri
 
-	multipleUnitInformation, _, err := p.sessionChargingReservation(chargingData, chargingSessionId, nil)
+	multipleUnitInformation, _, err := p.sessionChargingReservation(chargingData, chargingSessionId, nil, nil)
 
 	responseBody := models.Chf_ConvCharging_ChargingDataResponse{
 		MultipleUnitInformation: multipleUnitInformation,
@@ -474,7 +486,8 @@ func (p *Processor) BuildConvergedChargingDataUpdateResopone(
 ) (models.Chf_ConvCharging_ChargingDataResponse, bool, error) {
 	logger.ChargingdataPostLog.Info("In BuildConvergedChargingDataUpdateResopone")
 
-	multipleUnitInformation, partialRecord, err := p.sessionChargingReservation(chargingData, chargingSessionId, record)
+	multipleUnitInformation, partialRecord, err := p.sessionChargingReservation(
+		chargingData, chargingSessionId, record, nil)
 
 	responseBody := models.Chf_ConvCharging_ChargingDataResponse{
 		MultipleUnitInformation: multipleUnitInformation,
@@ -513,8 +526,11 @@ func unitCostOf(response *charging_datatype.ServiceUsageResponse) (uint32, error
 }
 
 // 32.296 6.2.2.3.1: Service usage request method with reservation
+// When missing is not nil (a final report), an entry without rating or account
+// data is skipped and its rating group recorded; the other entries still settle.
 func (p *Processor) sessionChargingReservation(
 	chargingData models.Chf_ConvCharging_ChargingDataRequest, chargingSessionId string, record *charging.Record,
+	missing *[]int32,
 ) ([]models.Chf_ConvCharging_MultipleUnitInformation, bool, error) {
 	var multipleUnitInformation []models.Chf_ConvCharging_MultipleUnitInformation
 	var partialRecord bool
@@ -554,353 +570,368 @@ func (p *Processor) sessionChargingReservation(
 	}
 
 	for unitUsageNum, unitUsage := range chargingData.MultipleUnitUsage {
-		if record != nil && record.SettlementPlan != nil &&
-			len(record.SettlementPlan.Steps[strconv.Itoa(unitUsageNum)]) != 0 {
-			info, partial, resumeErr := p.resumeSettlementEntry(ue, record, unitUsageNum)
-			if resumeErr != nil {
-				return nil, false, resumeErr
+		entryErr := func() error {
+			if record != nil && record.SettlementPlan != nil &&
+				len(record.SettlementPlan.Steps[strconv.Itoa(unitUsageNum)]) != 0 {
+				info, partial, resumeErr := p.resumeSettlementEntry(ue, record, unitUsageNum)
+				if resumeErr != nil {
+					return resumeErr
+				}
+				multipleUnitInformation = append(multipleUnitInformation, info)
+				partialRecord = partial
+				return nil
 			}
-			multipleUnitInformation = append(multipleUnitInformation, info)
-			partialRecord = partial
-			continue
-		}
-		var totalUsedUnit uint64
-		var finalUnitIndication models.Chf_ConvCharging_FinalUnitIndication
-		creditControl := false
+			var totalUsedUnit uint64
+			var finalUnitIndication models.Chf_ConvCharging_FinalUnitIndication
+			creditControl := false
 
-		rg := unitUsage.RatingGroup
-		key := charging.QuotaKey{ChargingDataRef: chargingSessionId, RatingGroup: rg, UPFID: unitUsage.UPFID}
-		before, known := ue.Quotas[key]
-		before.Known = known
-		reservedQuota, ratingType, unitCost := before.Reserved, before.RatingType, before.UnitCost
-		exhausted, closed := before.Exhausted, before.Closed
-		if !before.Known {
-			ratingType = charging_datatype.REQ_SUBTYPE_RESERVE
-		}
-		var ratings []charging.RatingExchange
-		var accountRequest *charging_datatype.AccountDebitRequest
-		var addGrantedUnits bool
-		thresholdIndex := -1
-		var previousThreshold uint64
+			rg := unitUsage.RatingGroup
+			key := charging.QuotaKey{ChargingDataRef: chargingSessionId, RatingGroup: rg, UPFID: unitUsage.UPFID}
+			before, known := ue.Quotas[key]
+			before.Known = known
+			reservedQuota, ratingType, unitCost := before.Reserved, before.RatingType, before.UnitCost
+			exhausted, closed := before.Exhausted, before.Closed
+			if !before.Known {
+				ratingType = charging_datatype.REQ_SUBTYPE_RESERVE
+			}
+			var ratings []charging.RatingExchange
+			var accountRequest *charging_datatype.AccountDebitRequest
+			var addGrantedUnits bool
+			thresholdIndex := -1
+			var previousThreshold uint64
 
-		unitInformation := models.Chf_ConvCharging_MultipleUnitInformation{
-			UPFID:               unitUsage.UPFID,
-			FinalUnitIndication: &finalUnitIndication,
-			RatingGroup:         rg,
-		}
+			unitInformation := models.Chf_ConvCharging_MultipleUnitInformation{
+				UPFID:               unitUsage.UPFID,
+				FinalUnitIndication: &finalUnitIndication,
+				RatingGroup:         rg,
+			}
 
-		for _, usedUnit := range unitUsage.UsedUnitContainer {
-			switch usedUnit.QuotaManagementIndicator {
-			case models.Chf_ConvCharging_QuotaManagementIndicator_OFFLINE_CHARGING:
+			for _, usedUnit := range unitUsage.UsedUnitContainer {
+				switch usedUnit.QuotaManagementIndicator {
+				case models.Chf_ConvCharging_QuotaManagementIndicator_OFFLINE_CHARGING:
+					unitInformation.Triggers = append(unitInformation.Triggers,
+						models.Chf_ConvCharging_Trigger{
+							TriggerType:     models.Chf_ConvCharging_TriggerType_QUOTA_THRESHOLD,
+							TriggerCategory: models.Chf_ConvCharging_TriggerCategory_IMMEDIATE_REPORT,
+						},
+					)
+
+					unitInformation.VolumeQuotaThreshold = 30000000
+					continue
+				case models.Chf_ConvCharging_QuotaManagementIndicator_ONLINE_CHARGING:
+					creditControl = true
+
+					for _, trigger := range chargingData.Triggers {
+						// Check if partial record is needed
+						partialRecord = true
+						switch t := trigger; {
+						case t == models.Chf_ConvCharging_Trigger{
+							TriggerType:     models.Chf_ConvCharging_TriggerType_VOLUME_LIMIT,
+							TriggerCategory: models.Chf_ConvCharging_TriggerCategory_IMMEDIATE_REPORT,
+						}:
+						case t.TriggerType == models.Chf_ConvCharging_TriggerType_MAX_NUMBER_OF_CHANGES_IN_CHARGING_CONDITIONS:
+						case t.TriggerType == models.Chf_ConvCharging_TriggerType_MANAGEMENT_INTERVENTION:
+						case t.TriggerType == models.Chf_ConvCharging_TriggerType_FINAL:
+							partialRecord = false
+						}
+					}
+					// calculate total used unit
+					totalUsedUnit += min(usedUnit.TotalVolume, math.MaxUint64-totalUsedUnit)
+				case models.Chf_ConvCharging_QuotaManagementIndicator_QUOTA_MANAGEMENT_SUSPENDED:
+					logger.ChargingdataPostLog.Errorf("Current do not support QUOTA MANAGEMENT SUSPENDED")
+				}
+			}
+			if !creditControl {
+				logger.ChargingdataPostLog.Infof("Credit Control are not required for rating group: %d", rg)
+				return nil
+			}
+			// In the independent-UPF model, omitting RequestedUnit ends this owner's
+			// quota cycle. Other UPFs using the same RG keep their own reservations.
+			if unitUsage.RequestedUnit == nil {
+				ratingType = charging_datatype.REQ_SUBTYPE_DEBIT
+				closed = true
+				partialRecord = false
+			} else if unitUsage.RequestedUnit.TotalVolume > 0 {
+				// An explicit credit request starts/reuses this UPF's quota cycle.
+				// Only a genuine ABMF final grant blocks further credit until recharge.
+				if closed {
+					exhausted = false
+				}
+				closed = false
+				if !exhausted {
+					ratingType = charging_datatype.REQ_SUBTYPE_RESERVE
+				}
+			}
+
+			ccr := &charging_datatype.AccountDebitRequest{
+				CcRequestType:  charging_datatype.UPDATE_REQUEST,
+				OriginHost:     datatype.DiameterIdentity(self.AbmfCfg.OriginHost),
+				OriginRealm:    datatype.DiameterIdentity(self.AbmfCfg.OriginRealm),
+				EventTimestamp: datatype.Time(time.Now().UTC()),
+				SubscriptionId: subscriberIdentifier,
+				UserName:       datatype.OctetString(self.Name),
+			}
+
+			accountID, identityErr := charging.Digest(
+				[]any{chargingSessionId, chargingData.InvocationSequenceNumber, unitUsageNum})
+			if identityErr != nil {
+				return identityErr
+			}
+			// The immutable ID carries its issue time so an expired ABMF operation
+			// cannot become a new debit by changing EventTimestamp after cache eviction.
+			ccr.SessionId = datatype.UTF8String(fmt.Sprintf("chf;%d;%s", time.Time(ccr.EventTimestamp).Unix(), accountID))
+			ccr.CcRequestNumber = 0
+
+			sur := &charging_datatype.ServiceUsageRequest{
+				SessionId:      datatype.UTF8String(strconv.Itoa(int(ue.RateSessionId))),
+				OriginHost:     datatype.DiameterIdentity(self.RatingCfg.OriginHost),
+				OriginRealm:    datatype.DiameterIdentity(self.RatingCfg.OriginRealm),
+				ActualTime:     datatype.Time(time.Now().UTC()),
+				SubscriptionId: subscriberIdentifier,
+				UserName:       datatype.OctetString(self.Name),
+			}
+
+			switch ratingType {
+			case charging_datatype.REQ_SUBTYPE_RESERVE:
+				// If there is no requested unit, nothing to reserve / grant.
+				if unitUsage.RequestedUnit == nil || unitUsage.RequestedUnit.TotalVolume <= 0 {
+					logger.ChargingdataPostLog.Infof("No RequestedUnit for rating group: %d, skip granting", rg)
+					return nil
+				}
+				var requestedQuota uint64
+
+				cost, costErr := p.getUnitCost(ue, rg, sur, &ratings)
+				if costErr != nil {
+					return costErr
+				}
+				unitCost = cost
+
+				var requestedTotalVolume uint64
+				if unitUsage.RequestedUnit != nil {
+					requestedTotalVolume = unitUsage.RequestedUnit.TotalVolume
+				}
+
+				usedQuota := monetaryUnits(totalUsedUnit, unitCost)
+				requestedQuota = min(monetaryUnits(requestedTotalVolume, unitCost), maxReUnits)
+				reservedQuota = max(reservedQuota, int64(usedQuota)-math.MaxInt64) - int64(usedQuota)
+
+				if reservedQuota <= 0 {
+					reserveQuota := min(uint64(-reservedQuota)+requestedQuota, math.MaxInt64)
+					ccr.CcRequestType = charging_datatype.UPDATE_REQUEST
+					ccr.RequestedAction = charging_datatype.DIRECT_DEBITING
+					ccr.MultipleServicesCreditControl = &charging_datatype.MultipleServicesCreditControl{
+						RatingGroup: datatype.Unsigned32(rg),
+						RequestedServiceUnit: &charging_datatype.RequestedServiceUnit{
+							CCTotalOctets: datatype.Unsigned64(reserveQuota),
+						},
+					}
+
+					accountRequest = ccr
+					addGrantedUnits = true
+				}
+
+				sur.ServiceRating = &charging_datatype.ServiceRating{
+					ServiceIdentifier: datatype.Unsigned32(rg),
+					MonetaryQuota:     datatype.Unsigned32(requestedQuota),
+					RequestSubType:    charging_datatype.REQ_SUBTYPE_RESERVE,
+				}
+
+				// Retrieve and save the tarrif for pricing the next usage
+				serviceUsageRsp, err := p.captureServiceUsage(ue, sur, &ratings)
+				if err != nil {
+					return fmt.Errorf("rating operation: %w", err)
+				}
+
+				cost, costErr = p.getUnitCost(ue, rg, sur, &ratings)
+				if costErr != nil {
+					return costErr
+				}
+				unitCost = cost
+
+				if serviceUsageRsp == nil || serviceUsageRsp.ServiceRating == nil {
+					return fmt.Errorf("rating response is missing service rating")
+				}
+				grantedUnit := min(uint64(serviceUsageRsp.ServiceRating.AllowedUnits), requestedTotalVolume)
+
+				if ratingType == charging_datatype.REQ_SUBTYPE_RESERVE {
+					thresholdIndex = len(unitInformation.Triggers)
+					previousThreshold = unitInformation.VolumeQuotaThreshold
+					unitInformation.Triggers = append(unitInformation.Triggers,
+						models.Chf_ConvCharging_Trigger{
+							TriggerType:     models.Chf_ConvCharging_TriggerType_QUOTA_THRESHOLD,
+							TriggerCategory: models.Chf_ConvCharging_TriggerCategory_IMMEDIATE_REPORT,
+						},
+					)
+
+					unitInformation.VolumeQuotaThreshold = uint64(float32(grantedUnit) * ue.VolumeThresholdRate)
+				}
+
 				unitInformation.Triggers = append(unitInformation.Triggers,
 					models.Chf_ConvCharging_Trigger{
-						TriggerType:     models.Chf_ConvCharging_TriggerType_QUOTA_THRESHOLD,
+						TriggerType:     models.Chf_ConvCharging_TriggerType_QUOTA_EXHAUSTED,
 						TriggerCategory: models.Chf_ConvCharging_TriggerCategory_IMMEDIATE_REPORT,
 					},
 				)
 
-				unitInformation.VolumeQuotaThreshold = 30000000
-				continue
-			case models.Chf_ConvCharging_QuotaManagementIndicator_ONLINE_CHARGING:
-				creditControl = true
-
-				for _, trigger := range chargingData.Triggers {
-					// Check if partial record is needed
-					partialRecord = true
-					switch t := trigger; {
-					case t == models.Chf_ConvCharging_Trigger{
-						TriggerType:     models.Chf_ConvCharging_TriggerType_VOLUME_LIMIT,
-						TriggerCategory: models.Chf_ConvCharging_TriggerCategory_IMMEDIATE_REPORT,
-					}:
-					case t.TriggerType == models.Chf_ConvCharging_TriggerType_MAX_NUMBER_OF_CHANGES_IN_CHARGING_CONDITIONS:
-					case t.TriggerType == models.Chf_ConvCharging_TriggerType_MANAGEMENT_INTERVENTION:
-					case t.TriggerType == models.Chf_ConvCharging_TriggerType_FINAL:
-						partialRecord = false
-					}
+				unitInformation.GrantedUnit = &models.Chf_ConvCharging_GrantedUnit{
+					TotalVolume:    grantedUnit,
+					DownlinkVolume: grantedUnit,
+					UplinkVolume:   grantedUnit,
 				}
-				// calculate total used unit
-				totalUsedUnit += min(usedUnit.TotalVolume, math.MaxUint64-totalUsedUnit)
-			case models.Chf_ConvCharging_QuotaManagementIndicator_QUOTA_MANAGEMENT_SUSPENDED:
-				logger.ChargingdataPostLog.Errorf("Current do not support QUOTA MANAGEMENT SUSPENDED")
-			}
-		}
-		if !creditControl {
-			logger.ChargingdataPostLog.Infof("Credit Control are not required for rating group: %d", rg)
-			continue
-		}
-		// In the independent-UPF model, omitting RequestedUnit ends this owner's
-		// quota cycle. Other UPFs using the same RG keep their own reservations.
-		if unitUsage.RequestedUnit == nil {
-			ratingType = charging_datatype.REQ_SUBTYPE_DEBIT
-			closed = true
-			partialRecord = false
-		} else if unitUsage.RequestedUnit.TotalVolume > 0 {
-			// An explicit credit request starts/reuses this UPF's quota cycle.
-			// Only a genuine ABMF final grant blocks further credit until recharge.
-			if closed {
-				exhausted = false
-			}
-			closed = false
-			if !exhausted {
-				ratingType = charging_datatype.REQ_SUBTYPE_RESERVE
-			}
-		}
+				logger.ChargingdataPostLog.Tracef("granted Unit: %d", unitInformation.GrantedUnit.TotalVolume)
 
-		ccr := &charging_datatype.AccountDebitRequest{
-			CcRequestType:  charging_datatype.UPDATE_REQUEST,
-			OriginHost:     datatype.DiameterIdentity(self.AbmfCfg.OriginHost),
-			OriginRealm:    datatype.DiameterIdentity(self.AbmfCfg.OriginRealm),
-			EventTimestamp: datatype.Time(time.Now().UTC()),
-			SubscriptionId: subscriberIdentifier,
-			UserName:       datatype.OctetString(self.Name),
-		}
+				// The timer of VolumeLimit is remain in SMF
+				if ue.VolumeLimit != 0 {
+					unitInformation.Triggers = append(unitInformation.Triggers,
+						models.Chf_ConvCharging_Trigger{
+							TriggerType:     models.Chf_ConvCharging_TriggerType_VOLUME_LIMIT,
+							TriggerCategory: models.Chf_ConvCharging_TriggerCategory_DEFERRED_REPORT,
+							VolumeLimit:     ue.VolumeLimit,
+						},
+					)
+				}
 
-		accountID, identityErr := charging.Digest(
-			[]any{chargingSessionId, chargingData.InvocationSequenceNumber, unitUsageNum})
-		if identityErr != nil {
-			return nil, false, identityErr
-		}
-		// The immutable ID carries its issue time so an expired ABMF operation
-		// cannot become a new debit by changing EventTimestamp after cache eviction.
-		ccr.SessionId = datatype.UTF8String(fmt.Sprintf("chf;%d;%s", time.Time(ccr.EventTimestamp).Unix(), accountID))
-		ccr.CcRequestNumber = 0
+				// VolumeLimit for PDU session only need to add once
+				if ue.VolumeLimitPDU != 0 && unitUsageNum == 0 {
+					unitInformation.Triggers = append(unitInformation.Triggers,
+						models.Chf_ConvCharging_Trigger{
+							TriggerType:     models.Chf_ConvCharging_TriggerType_VOLUME_LIMIT,
+							TriggerCategory: models.Chf_ConvCharging_TriggerCategory_IMMEDIATE_REPORT,
+							VolumeLimit:     ue.VolumeLimitPDU,
+						},
+					)
+				}
 
-		sur := &charging_datatype.ServiceUsageRequest{
-			SessionId:      datatype.UTF8String(strconv.Itoa(int(ue.RateSessionId))),
-			OriginHost:     datatype.DiameterIdentity(self.RatingCfg.OriginHost),
-			OriginRealm:    datatype.DiameterIdentity(self.RatingCfg.OriginRealm),
-			ActualTime:     datatype.Time(time.Now().UTC()),
-			SubscriptionId: subscriberIdentifier,
-			UserName:       datatype.OctetString(self.Name),
-		}
+				// The timer of QuotaValidityTime is remain in UPF
+				if ue.QuotaValidityTime != 0 {
+					unitInformation.Triggers = append(unitInformation.Triggers,
+						models.Chf_ConvCharging_Trigger{
+							TriggerType:     models.Chf_ConvCharging_TriggerType_VALIDITY_TIME,
+							TriggerCategory: models.Chf_ConvCharging_TriggerCategory_IMMEDIATE_REPORT,
+						},
+					)
+					unitInformation.ValidityTime = ue.QuotaValidityTime
+				}
 
-		switch ratingType {
-		case charging_datatype.REQ_SUBTYPE_RESERVE:
-			// If there is no requested unit, nothing to reserve / grant.
-			if unitUsage.RequestedUnit == nil || unitUsage.RequestedUnit.TotalVolume <= 0 {
-				logger.ChargingdataPostLog.Infof("No RequestedUnit for rating group: %d, skip granting", rg)
-				continue
-			}
-			var requestedQuota uint64
+			case charging_datatype.REQ_SUBTYPE_DEBIT:
+				logger.ChargingdataPostLog.Info("Debit mode, will not grant unit")
+				// retrieved tarrif for final pricing
+				price, cost, err := p.priceConsumedUnits(ue, rg, sur, totalUsedUnit, &ratings)
+				if err != nil {
+					return fmt.Errorf("rating operation: %w", err)
+				}
+				if totalUsedUnit > 0 {
+					unitCost = cost
+				}
+				logger.ChargingdataPostLog.Tracef(
+					"price %+v, reservedQuota: %+v", price, reservedQuota)
 
-			cost, costErr := p.getUnitCost(ue, rg, sur, &ratings)
-			if costErr != nil {
-				return nil, false, costErr
-			}
-			unitCost = cost
-
-			var requestedTotalVolume uint64
-			if unitUsage.RequestedUnit != nil {
-				requestedTotalVolume = unitUsage.RequestedUnit.TotalVolume
-			}
-
-			usedQuota := monetaryUnits(totalUsedUnit, unitCost)
-			requestedQuota = min(monetaryUnits(requestedTotalVolume, unitCost), maxReUnits)
-			reservedQuota = max(reservedQuota, int64(usedQuota)-math.MaxInt64) - int64(usedQuota)
-
-			if reservedQuota <= 0 {
-				reserveQuota := min(uint64(-reservedQuota)+requestedQuota, math.MaxInt64)
-				ccr.CcRequestType = charging_datatype.UPDATE_REQUEST
-				ccr.RequestedAction = charging_datatype.DIRECT_DEBITING
-				ccr.MultipleServicesCreditControl = &charging_datatype.MultipleServicesCreditControl{
-					RatingGroup: datatype.Unsigned32(rg),
-					RequestedServiceUnit: &charging_datatype.RequestedServiceUnit{
-						CCTotalOctets: datatype.Unsigned64(reserveQuota),
-					},
+				if int64(price) < reservedQuota {
+					reservedRemained := reservedQuota - int64(price)
+					ccr.RequestedAction = charging_datatype.REFUND_ACCOUNT
+					ccr.MultipleServicesCreditControl = &charging_datatype.MultipleServicesCreditControl{
+						RatingGroup: datatype.Unsigned32(rg),
+						RequestedServiceUnit: &charging_datatype.RequestedServiceUnit{
+							CCTotalOctets: datatype.Unsigned64(reservedRemained),
+						},
+					}
+				} else {
+					// The final consumed quota exceed the reserved quota
+					// Deduct the extra consumed quota from the user account
+					extraConsumed := uint64(price)
+					if reservedQuota < 0 {
+						extraConsumed = min(extraConsumed+uint64(-(reservedQuota+1))+1, math.MaxInt64)
+					} else {
+						extraConsumed -= uint64(reservedQuota)
+					}
+					ccr.RequestedAction = charging_datatype.DIRECT_DEBITING
+					ccr.CcRequestType = charging_datatype.TERMINATION_REQUEST
+					ccr.MultipleServicesCreditControl = &charging_datatype.MultipleServicesCreditControl{
+						RatingGroup: datatype.Unsigned32(rg),
+						UsedServiceUnit: &charging_datatype.UsedServiceUnit{
+							CCTotalOctets: datatype.Unsigned64(extraConsumed),
+						},
+					}
 				}
 
 				accountRequest = ccr
-				addGrantedUnits = true
-			}
+				reservedQuota = 0
 
-			sur.ServiceRating = &charging_datatype.ServiceRating{
-				ServiceIdentifier: datatype.Unsigned32(rg),
-				MonetaryQuota:     datatype.Unsigned32(requestedQuota),
-				RequestSubType:    charging_datatype.REQ_SUBTYPE_RESERVE,
-			}
-
-			// Retrieve and save the tarrif for pricing the next usage
-			serviceUsageRsp, err := p.captureServiceUsage(ue, sur, &ratings)
-			if err != nil {
-				return nil, false, fmt.Errorf("rating operation: %w", err)
-			}
-
-			cost, costErr = p.getUnitCost(ue, rg, sur, &ratings)
-			if costErr != nil {
-				return nil, false, costErr
-			}
-			unitCost = cost
-
-			if serviceUsageRsp == nil || serviceUsageRsp.ServiceRating == nil {
-				return nil, false, fmt.Errorf("rating response is missing service rating")
-			}
-			grantedUnit := min(uint64(serviceUsageRsp.ServiceRating.AllowedUnits), requestedTotalVolume)
-
-			if ratingType == charging_datatype.REQ_SUBTYPE_RESERVE {
-				thresholdIndex = len(unitInformation.Triggers)
-				previousThreshold = unitInformation.VolumeQuotaThreshold
 				unitInformation.Triggers = append(unitInformation.Triggers,
 					models.Chf_ConvCharging_Trigger{
-						TriggerType:     models.Chf_ConvCharging_TriggerType_QUOTA_THRESHOLD,
+						TriggerType:     models.Chf_ConvCharging_TriggerType_QUOTA_EXHAUSTED,
 						TriggerCategory: models.Chf_ConvCharging_TriggerCategory_IMMEDIATE_REPORT,
 					},
 				)
-
-				unitInformation.VolumeQuotaThreshold = uint64(float32(grantedUnit) * ue.VolumeThresholdRate)
+				unitInformation.GrantedUnit = &models.Chf_ConvCharging_GrantedUnit{
+					TotalVolume:    0,
+					DownlinkVolume: 0,
+					UplinkVolume:   0,
+				}
 			}
-
-			unitInformation.Triggers = append(unitInformation.Triggers,
-				models.Chf_ConvCharging_Trigger{
-					TriggerType:     models.Chf_ConvCharging_TriggerType_QUOTA_EXHAUSTED,
-					TriggerCategory: models.Chf_ConvCharging_TriggerCategory_IMMEDIATE_REPORT,
+			step := &charging.SettlementStep{
+				UsageIndex: unitUsageNum, QuotaKey: key, RatingGroup: rg, UPFID: unitUsage.UPFID,
+				Before: before, Planned: charging.QuotaState{
+					Known: true, Reserved: reservedQuota, RatingType: ratingType, UnitCost: unitCost,
+					Exhausted: exhausted, Closed: closed,
 				},
-			)
-
-			unitInformation.GrantedUnit = &models.Chf_ConvCharging_GrantedUnit{
-				TotalVolume:    grantedUnit,
-				DownlinkVolume: grantedUnit,
-				UplinkVolume:   grantedUnit,
+				Ratings: ratings, AccountRequest: accountRequest, AddGrantedUnits: addGrantedUnits,
+				UnitInformation: unitInformation, PartialRecord: partialRecord,
+				ThresholdRate: ue.VolumeThresholdRate, AdjustThreshold: thresholdIndex >= 0,
 			}
-			logger.ChargingdataPostLog.Tracef("granted Unit: %d", unitInformation.GrantedUnit.TotalVolume)
-
-			// The timer of VolumeLimit is remain in SMF
-			if ue.VolumeLimit != 0 {
-				unitInformation.Triggers = append(unitInformation.Triggers,
-					models.Chf_ConvCharging_Trigger{
-						TriggerType:     models.Chf_ConvCharging_TriggerType_VOLUME_LIMIT,
-						TriggerCategory: models.Chf_ConvCharging_TriggerCategory_DEFERRED_REPORT,
-						VolumeLimit:     ue.VolumeLimit,
-					},
-				)
-			}
-
-			// VolumeLimit for PDU session only need to add once
-			if ue.VolumeLimitPDU != 0 && unitUsageNum == 0 {
-				unitInformation.Triggers = append(unitInformation.Triggers,
-					models.Chf_ConvCharging_Trigger{
-						TriggerType:     models.Chf_ConvCharging_TriggerType_VOLUME_LIMIT,
-						TriggerCategory: models.Chf_ConvCharging_TriggerCategory_IMMEDIATE_REPORT,
-						VolumeLimit:     ue.VolumeLimitPDU,
-					},
-				)
-			}
-
-			// The timer of QuotaValidityTime is remain in UPF
-			if ue.QuotaValidityTime != 0 {
-				unitInformation.Triggers = append(unitInformation.Triggers,
-					models.Chf_ConvCharging_Trigger{
-						TriggerType:     models.Chf_ConvCharging_TriggerType_VALIDITY_TIME,
-						TriggerCategory: models.Chf_ConvCharging_TriggerCategory_IMMEDIATE_REPORT,
-					},
-				)
-				unitInformation.ValidityTime = ue.QuotaValidityTime
-			}
-
-		case charging_datatype.REQ_SUBTYPE_DEBIT:
-			logger.ChargingdataPostLog.Info("Debit mode, will not grant unit")
-			// retrieved tarrif for final pricing
-			price, cost, err := p.priceConsumedUnits(ue, rg, sur, totalUsedUnit, &ratings)
-			if err != nil {
-				return nil, false, fmt.Errorf("rating operation: %w", err)
-			}
-			if totalUsedUnit > 0 {
-				unitCost = cost
-			}
-			logger.ChargingdataPostLog.Tracef(
-				"price %+v, reservedQuota: %+v", price, reservedQuota)
-
-			if int64(price) < reservedQuota {
-				reservedRemained := reservedQuota - int64(price)
-				ccr.RequestedAction = charging_datatype.REFUND_ACCOUNT
-				ccr.MultipleServicesCreditControl = &charging_datatype.MultipleServicesCreditControl{
-					RatingGroup: datatype.Unsigned32(rg),
-					RequestedServiceUnit: &charging_datatype.RequestedServiceUnit{
-						CCTotalOctets: datatype.Unsigned64(reservedRemained),
-					},
+			if addGrantedUnits {
+				// Freeze both response branches before ABMF can return a final grant.
+				finalInformation := unitInformation
+				finalInformation.FinalUnitIndication = &models.Chf_ConvCharging_FinalUnitIndication{
+					FinalUnitAction: models.Chf_ConvCharging_FinalUnitAction_TERMINATE,
 				}
-			} else {
-				// The final consumed quota exceed the reserved quota
-				// Deduct the extra consumed quota from the user account
-				extraConsumed := uint64(price)
-				if reservedQuota < 0 {
-					extraConsumed = min(extraConsumed+uint64(-(reservedQuota+1))+1, math.MaxInt64)
-				} else {
-					extraConsumed -= uint64(reservedQuota)
+				finalInformation.Triggers = append([]models.Chf_ConvCharging_Trigger(nil), unitInformation.Triggers...)
+				if thresholdIndex >= 0 {
+					finalInformation.Triggers = append(finalInformation.Triggers[:thresholdIndex],
+						finalInformation.Triggers[thresholdIndex+1:]...)
+					finalInformation.VolumeQuotaThreshold = previousThreshold
 				}
-				ccr.RequestedAction = charging_datatype.DIRECT_DEBITING
-				ccr.CcRequestType = charging_datatype.TERMINATION_REQUEST
-				ccr.MultipleServicesCreditControl = &charging_datatype.MultipleServicesCreditControl{
-					RatingGroup: datatype.Unsigned32(rg),
-					UsedServiceUnit: &charging_datatype.UsedServiceUnit{
-						CCTotalOctets: datatype.Unsigned64(extraConsumed),
-					},
+				step.FinalUnitInformation = &finalInformation
+			}
+			if err := p.saveSettlementStep(record, step); err != nil {
+				return err
+			}
+			outcome, executeErr := p.executeSettlementStep(ue, step)
+			if executeErr != nil {
+				return executeErr
+			}
+			unitInformation = outcome.UnitInformation
+
+			if err := p.saveSettlementOutcome(record, unitUsageNum, outcome); err != nil {
+				return err
+			}
+			if ue.Quotas == nil {
+				ue.Quotas = make(map[charging.QuotaKey]charging.QuotaState)
+			}
+			after := outcome.After
+			if record != nil {
+				var applyErr error
+				after, applyErr = p.applyQuota(record, unitUsageNum)
+				if applyErr != nil {
+					return applyErr
 				}
 			}
-
-			accountRequest = ccr
-			reservedQuota = 0
-
-			unitInformation.Triggers = append(unitInformation.Triggers,
-				models.Chf_ConvCharging_Trigger{
-					TriggerType:     models.Chf_ConvCharging_TriggerType_QUOTA_EXHAUSTED,
-					TriggerCategory: models.Chf_ConvCharging_TriggerCategory_IMMEDIATE_REPORT,
-				},
-			)
-			unitInformation.GrantedUnit = &models.Chf_ConvCharging_GrantedUnit{
-				TotalVolume:    0,
-				DownlinkVolume: 0,
-				UplinkVolume:   0,
+			ue.Quotas[key] = after
+			multipleUnitInformation = append(multipleUnitInformation, unitInformation)
+			return nil
+		}()
+		if entryErr != nil {
+			if missing == nil || !errors.Is(entryErr, charging.ErrChargingDataNotFound) {
+				return nil, false, entryErr
+			}
+			// A final report settles every other entry. This one cannot be rated
+			// or debited, and its account request was refused, so drop its step.
+			logger.ChargingdataPostLog.Errorf("Settle without rating group %d: %v", unitUsage.RatingGroup, entryErr)
+			*missing = append(*missing, unitUsage.RatingGroup)
+			if record != nil && record.SettlementPlan != nil {
+				delete(record.SettlementPlan.Steps, strconv.Itoa(unitUsageNum))
 			}
 		}
-		step := &charging.SettlementStep{
-			UsageIndex: unitUsageNum, QuotaKey: key, RatingGroup: rg, UPFID: unitUsage.UPFID,
-			Before: before, Planned: charging.QuotaState{
-				Known: true, Reserved: reservedQuota, RatingType: ratingType, UnitCost: unitCost,
-				Exhausted: exhausted, Closed: closed,
-			},
-			Ratings: ratings, AccountRequest: accountRequest, AddGrantedUnits: addGrantedUnits,
-			UnitInformation: unitInformation, PartialRecord: partialRecord,
-			ThresholdRate: ue.VolumeThresholdRate, AdjustThreshold: thresholdIndex >= 0,
-		}
-		if addGrantedUnits {
-			// Freeze both response branches before ABMF can return a final grant.
-			finalInformation := unitInformation
-			finalInformation.FinalUnitIndication = &models.Chf_ConvCharging_FinalUnitIndication{
-				FinalUnitAction: models.Chf_ConvCharging_FinalUnitAction_TERMINATE,
-			}
-			finalInformation.Triggers = append([]models.Chf_ConvCharging_Trigger(nil), unitInformation.Triggers...)
-			if thresholdIndex >= 0 {
-				finalInformation.Triggers = append(finalInformation.Triggers[:thresholdIndex],
-					finalInformation.Triggers[thresholdIndex+1:]...)
-				finalInformation.VolumeQuotaThreshold = previousThreshold
-			}
-			step.FinalUnitInformation = &finalInformation
-		}
-		if err := p.saveSettlementStep(record, step); err != nil {
-			return nil, false, err
-		}
-		outcome, executeErr := p.executeSettlementStep(ue, step)
-		if executeErr != nil {
-			return nil, false, executeErr
-		}
-		unitInformation = outcome.UnitInformation
-
-		if err := p.saveSettlementOutcome(record, unitUsageNum, outcome); err != nil {
-			return nil, false, err
-		}
-		if ue.Quotas == nil {
-			ue.Quotas = make(map[charging.QuotaKey]charging.QuotaState)
-		}
-		after := outcome.After
-		if record != nil {
-			var applyErr error
-			after, applyErr = p.applyQuota(record, unitUsageNum)
-			if applyErr != nil {
-				return nil, false, applyErr
-			}
-		}
-		ue.Quotas[key] = after
-		multipleUnitInformation = append(multipleUnitInformation, unitInformation)
 	}
 
 	return multipleUnitInformation, partialRecord, nil

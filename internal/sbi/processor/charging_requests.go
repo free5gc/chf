@@ -23,8 +23,14 @@ const (
 )
 
 func chargingProblem(err error) *models.ProblemDetails {
-	if errors.Is(err, charging.ErrPending) || errors.Is(err, charging.ErrCapacity) ||
-		errors.Is(err, charging.ErrStopped) {
+	// TS 29.500 Table 5.2.7.2-1: an overloaded NF answers 503 NF_CONGESTION.
+	if errors.Is(err, charging.ErrCapacity) || errors.Is(err, charging.ErrCongested) {
+		return &models.ProblemDetails{
+			Title: http.StatusText(http.StatusServiceUnavailable), Status: http.StatusServiceUnavailable,
+			Cause: "NF_CONGESTION", Detail: err.Error(),
+		}
+	}
+	if errors.Is(err, charging.ErrPending) || errors.Is(err, charging.ErrStopped) {
 		return &models.ProblemDetails{
 			Title: http.StatusText(http.StatusServiceUnavailable), Status: http.StatusServiceUnavailable,
 			Detail: err.Error(),
@@ -120,13 +126,33 @@ func (p *Processor) rejectChargingRequest(
 	return problem
 }
 
+// TS 32.291 6.1.7.3: missing rating or account data is CHARGING_FAILED.
+func chargingFailed(err error) *models.ProblemDetails {
+	return &models.ProblemDetails{
+		Status: http.StatusBadRequest, Cause: "CHARGING_FAILED", Detail: err.Error(),
+	}
+}
+
+// failChargingRequest ends a failed invocation. A first attempt in which every
+// account request was answered and none applied has no accounting effect, so
+// it must not hold the session's invocation fence: CHARGING_FAILED is final
+// and congestion forgets the invocation so a retry starts again. Otherwise the
+// outcome is uncertain and only the same invocation can resume it, so the
+// answer is a 5xx that the consumer retries with the same sequence number.
 func (p *Processor) failChargingRequest(record *charging.Record, err error) *models.ProblemDetails {
+	// A retry can hold steps whose earlier account outcome is unknown.
+	unapplied := !record.Retry && len(record.SettlementPlan.Outcomes) == 0
+	switch {
+	case unapplied && errors.Is(err, charging.ErrChargingDataNotFound):
+		return p.rejectChargingRequest(record, chargingFailed(err))
+	case unapplied && errors.Is(err, charging.ErrCongested):
+		p.requests.Abort(record)
+		return chargingProblem(err)
+	}
 	record.Failure = err.Error()
 	p.requests.Fail(record, p.expireChargingRequest)
-	if errors.Is(err, charging.ErrChargingDataNotFound) {
-		return &models.ProblemDetails{
-			Status: http.StatusBadRequest, Cause: "CHARGING_FAILED", Detail: record.Failure,
-		}
+	if errors.Is(err, charging.ErrCongested) {
+		return chargingProblem(err)
 	}
 	return chargingProblem(fmt.Errorf("charging operation awaiting the same invocation retry: %w", err))
 }

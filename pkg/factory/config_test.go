@@ -1,9 +1,11 @@
 package factory
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/asaskevich/govalidator"
+	"gopkg.in/yaml.v2"
 
 	"github.com/free5gc/util/nfheartbeat"
 )
@@ -65,6 +67,37 @@ func TestNfHeartBeatTimerRange(t *testing.T) {
 			fieldErr := govalidator.ErrorByField(err, "NfHeartBeatTimer")
 			if gotErr := fieldErr != ""; gotErr != tt.wantErr {
 				t.Errorf("nfHeartBeatTimer %d: field error = %q, want error %v", tt.timer, fieldErr, tt.wantErr)
+			}
+		})
+	}
+}
+
+// yaml.v2 decodes a bare number into time.Duration as nanoseconds, so
+// "chargingRetryRetention: 60" must be rejected instead of meaning 60ns.
+func TestChargingRetryRetentionBounds(t *testing.T) {
+	tests := []struct {
+		value   string
+		wantErr bool
+	}{
+		{value: "", wantErr: false},
+		{value: "60", wantErr: true},
+		{value: "9s", wantErr: true},
+		{value: "10s", wantErr: false},
+		{value: "60s", wantErr: false},
+		{value: "10m", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.value, func(t *testing.T) {
+			c := &Configuration{NfInstanceId: "x"}
+			if tt.value != "" {
+				if err := yaml.Unmarshal([]byte("chargingRetryRetention: "+tt.value), c); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := c.validate()
+			// Other required fields are absent here; only the retention error matters.
+			if gotErr := err != nil && strings.Contains(err.Error(), "chargingRetryRetention"); gotErr != tt.wantErr {
+				t.Errorf("chargingRetryRetention %q: err = %v, want error %v", tt.value, err, tt.wantErr)
 			}
 		})
 	}

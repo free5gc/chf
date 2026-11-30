@@ -284,6 +284,9 @@ func (p *Processor) UpdateCDR(
 	return nil
 }
 
+// TS 32.298 causeForRecClosing abnormalRelease.
+const cdrCauseAbnormalRelease = 4
+
 func (p *Processor) CloseCDR(record *cdrType.CHFRecord, partial bool) error {
 	logger.ChargingdataPostLog.Infof("Close CDR")
 
@@ -470,9 +473,10 @@ type cdrChange struct {
 	stamp  time.Time
 }
 
+// abnormal closes a released record with abnormalRelease (4) instead of normalRelease.
 func (p *Processor) prepareCDRChange(
 	state *charging.CDRState, data models.Chf_ConvCharging_ChargingDataRequest,
-	operation string, partial bool, stamp time.Time,
+	operation string, partial, abnormal bool, stamp time.Time,
 ) (*cdrChange, error) {
 	if state.Closed || state.Subscriber != data.SubscriberIdentifier ||
 		(operation != chargingUpdateOperation && operation != chargingReleaseOperation) {
@@ -513,6 +517,9 @@ func (p *Processor) prepareCDRChange(
 	if operation == chargingReleaseOperation {
 		if err = p.CloseCDR(change.After.Current, false); err != nil {
 			return nil, err
+		}
+		if abnormal {
+			change.After.Current.ChargingFunctionRecord.CauseForRecClosing.Value = cdrCauseAbnormalRelease
 		}
 		change.Closed = append(change.Closed, change.After.Current)
 		change.After.Closed = true
@@ -582,7 +589,7 @@ func (p *Processor) rotateCDR(change *cdrChange) error {
 }
 
 // Keep local CDR progress so retrying a failed file write does not append usage twice.
-func (p *Processor) applyChargingCDR(ue *chf_context.ChfUe, record *charging.Record, partial bool) error {
+func (p *Processor) applyChargingCDR(ue *chf_context.ChfUe, record *charging.Record, partial, abnormal bool) error {
 	if record.State != charging.Processing && record.State != charging.Uncertain {
 		return charging.ErrPending
 	}
@@ -601,7 +608,7 @@ func (p *Processor) applyChargingCDR(ue *chf_context.ChfUe, record *charging.Rec
 	state := &charging.CDRState{
 		Subscriber: ue.Supi, NotifyURI: ue.NotifyUri, Current: ue.Cdr[record.Session], Closed: progress.Closed,
 	}
-	change, err := p.prepareCDRChange(state, data, record.Operation, partial, stamp)
+	change, err := p.prepareCDRChange(state, data, record.Operation, partial, abnormal, stamp)
 	if err != nil {
 		return err
 	}

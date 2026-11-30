@@ -46,9 +46,13 @@ func NewProcessor(chf ProcessorChf) (*Processor, error) {
 	if retention == 0 {
 		retention = charging.UncertainTimeout
 	}
-	// Keep CHF's retention below the ABMF replay lifetime.
-	if retention <= 0 || retention >= charging.AccountReplayWindow {
-		return nil, fmt.Errorf("chargingRetryRetention must be positive and less than %s", charging.AccountReplayWindow)
+	// A bare YAML number is nanoseconds; such a retention would close the CDR
+	// before the consumer's first retry. The upper bound keeps it well below
+	// the default ABMF replay lifetime.
+	if retention < charging.MinRetryRetention || retention >= charging.AccountReplayWindow {
+		return nil, fmt.Errorf("chargingRetryRetention %s must be at least %s and less than %s; "+
+			"write a duration with its unit, such as 60s",
+			retention, charging.MinRetryRetention, charging.AccountReplayWindow)
 	}
 	p := &Processor{ProcessorChf: chf}
 	p.requests.RetryRetention = retention

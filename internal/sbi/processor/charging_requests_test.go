@@ -423,6 +423,10 @@ func TestChargingRetryRetentionConfiguration(t *testing.T) {
 		{"configured", "90s", 90 * time.Second, false},
 		{"negative", "-1s", 0, true},
 		{"account replay boundary", "10m", 0, true},
+		// yaml.v2 decodes a bare number into time.Duration as nanoseconds.
+		{"unitless number", "60", 0, true},
+		{"below lower bound", "9s", 0, true},
+		{"lower bound", "10s", 10 * time.Second, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &factory.Config{Configuration: &factory.Configuration{}}
@@ -442,10 +446,14 @@ func TestChargingRetryRetentionConfiguration(t *testing.T) {
 	}
 }
 
+// TS 32.290 5.5.3: a final report ends the session even when an account is
+// missing. CHARGING_FAILED is final: the CDR closes as an abnormal release and
+// a retry replays the answer instead of debiting later.
 func TestMongoChargingReleaseRejectsMissingAccount(t *testing.T) {
 	db := testutil.Mongo(t)
 	p, request, ref := chargingRequestSession(t)
 	useMongoQuotaAccount(t, p, db, request.SubscriberIdentifier, "100")
+	closed := captureClosedCDRs(p)
 	collection := db.Collection("policyData.ues.chargingData")
 	filter := bson.M{"ueId": request.SubscriberIdentifier, "ratingGroup": 10}
 	removed, err := collection.DeleteOne(t.Context(), filter)
@@ -455,18 +463,125 @@ func TestMongoChargingReleaseRejectsMissingAccount(t *testing.T) {
 	response := chargingAPIResponse(t, p, request, ref, chargingReleaseOperation)
 	require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
 	require.Contains(t, response.Body.String(), "CHARGING_FAILED")
-	require.Contains(t, response.Body.String(), "no account")
+	require.Contains(t, response.Body.String(), "rating groups [10]")
+	require.Equal(t, []int64{cdrCauseAbnormalRelease}, *closed)
+	_, live := chf_context.GetSelf().ChfUeFindBySupi(request.SubscriberIdentifier)
+	require.False(t, live, "the released resource is retired")
 	_, err = collection.InsertOne(t.Context(), bson.M{
 		"ueId": request.SubscriberIdentifier, "ratingGroup": 10, "quota": "100",
 	})
 	require.NoError(t, err)
 
 	request.RetransmissionIndicator = true
-	for range 2 {
-		response = chargingAPIResponse(t, p, request, ref, chargingReleaseOperation)
-		require.Equal(t, http.StatusNoContent, response.Code, response.Body.String())
+	retried := chargingAPIResponse(t, p, request, ref, chargingReleaseOperation)
+	require.Equal(t, response.Code, retried.Code)
+	require.Equal(t, response.Body.String(), retried.Body.String())
+	requireQuotaBalance(t, db, request.SubscriberIdentifier, 100)
+}
+
+// C1: CHARGING_FAILED without any accounting effect must release the
+// invocation fence, so the consumer's next invocation is processed (not 503).
+func TestChargingUpdateMissingDataReleasesInvocationFence(t *testing.T) {
+	p, request, ref := chargingRequestSession(t)
+	original := p.accountDebit
+	missing := true
+	p.accountDebit = func(ue *chf_context.ChfUe, r *charging_datatype.AccountDebitRequest) (
+		*charging_datatype.AccountDebitResponse, error,
+	) {
+		if missing {
+			return nil, charging.ErrChargingDataNotFound
+		}
+		return original(ue, r)
 	}
-	requireQuotaBalance(t, db, request.SubscriberIdentifier, 60)
+	request.MultipleUnitUsage = []models.Chf_ConvCharging_MultipleUnitUsage{onlineQuotaUsage("upf-a", 0, true)}
+	response := chargingAPIResponse(t, p, request, ref, chargingUpdateOperation)
+	require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+	require.Contains(t, response.Body.String(), "CHARGING_FAILED")
+
+	missing = false
+	request.InvocationSequenceNumber++
+	request.MultipleUnitUsage = []models.Chf_ConvCharging_MultipleUnitUsage{onlineQuotaUsage("upf-a", 0, false)}
+	released := chargingAPIResponse(t, p, request, ref, chargingReleaseOperation)
+	require.Equal(t, http.StatusNoContent, released.Code, released.Body.String())
+}
+
+// Once an account changed, the result is uncertain: answer 5xx so the consumer
+// retries the same invocation, which resumes instead of debiting again.
+func TestChargingMissingDataAfterDebitAwaitsSameInvocation(t *testing.T) {
+	p, request, ref := chargingRequestSession(t)
+	var calls atomic.Int32
+	missing := true
+	p.accountDebit = func(ue *chf_context.ChfUe, r *charging_datatype.AccountDebitRequest) (
+		*charging_datatype.AccountDebitResponse, error,
+	) {
+		calls.Add(1)
+		if missing && r.MultipleServicesCreditControl.RatingGroup == 20 {
+			return nil, charging.ErrChargingDataNotFound
+		}
+		return grantQuotaRequest(ue, r)
+	}
+	second := onlineQuotaUsage("upf-a", 0, true)
+	second.RatingGroup = 20
+	request.MultipleUnitUsage = []models.Chf_ConvCharging_MultipleUnitUsage{
+		onlineQuotaUsage("upf-a", 0, true), second,
+	}
+	response := chargingAPIResponse(t, p, request, ref, chargingUpdateOperation)
+	require.Equal(t, http.StatusInternalServerError, response.Code, response.Body.String())
+	require.Equal(t, int32(2), calls.Load())
+
+	missing = false
+	request.RetransmissionIndicator = true
+	response = chargingAPIResponse(t, p, request, ref, chargingUpdateOperation)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	require.Equal(t, int32(3), calls.Load(), "the applied entry is resumed, not debited again")
+}
+
+// A final report settles the entries that have data and reports the rest.
+func TestChargingReleaseSettlesOtherRatingGroups(t *testing.T) {
+	p, request, ref := chargingRequestSession(t)
+	closed := captureClosedCDRs(p)
+	var settled []int32
+	p.accountDebit = func(ue *chf_context.ChfUe, r *charging_datatype.AccountDebitRequest) (
+		*charging_datatype.AccountDebitResponse, error,
+	) {
+		if r.MultipleServicesCreditControl.RatingGroup == 20 {
+			return nil, charging.ErrChargingDataNotFound
+		}
+		settled = append(settled, int32(r.MultipleServicesCreditControl.RatingGroup))
+		return grantQuotaRequest(ue, r)
+	}
+	second := onlineQuotaUsage("upf-a", 5, false)
+	second.RatingGroup = 20
+	request.MultipleUnitUsage = append(request.MultipleUnitUsage, second)
+	problem := p.ChargingDataRelease(request, ref)
+	require.NotNil(t, problem)
+	require.Equal(t, int32(http.StatusBadRequest), problem.Status)
+	require.Equal(t, "CHARGING_FAILED", problem.Cause)
+	require.Equal(t, []int32{10}, settled)
+	require.Equal(t, []int64{cdrCauseAbnormalRelease}, *closed)
+}
+
+// C2: a congested backend refused the operation before any effect, so the
+// answer is 503 NF_CONGESTION and the same invocation is processed again.
+func TestChargingCongestionForgetsUnappliedInvocation(t *testing.T) {
+	p, request, ref := chargingRequestSession(t)
+	original := p.accountDebit
+	var calls atomic.Int32
+	p.accountDebit = func(ue *chf_context.ChfUe, r *charging_datatype.AccountDebitRequest) (
+		*charging_datatype.AccountDebitResponse, error,
+	) {
+		if calls.Add(1) == 1 {
+			return nil, charging.ErrCongested
+		}
+		return original(ue, r)
+	}
+	response := chargingAPIResponse(t, p, request, ref, chargingUpdateOperation)
+	require.Equal(t, http.StatusServiceUnavailable, response.Code, response.Body.String())
+	require.Contains(t, response.Body.String(), "NF_CONGESTION")
+	request.RetransmissionIndicator = true
+	response = chargingAPIResponse(t, p, request, ref, chargingUpdateOperation)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	require.Equal(t, int32(2), calls.Load())
 }
 
 func TestChargingReleaseRejectsMissingTariffWithoutDebit(t *testing.T) {

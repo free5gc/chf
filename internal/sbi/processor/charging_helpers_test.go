@@ -182,3 +182,17 @@ func requireQuotaBalance(t *testing.T, db *mongo.Database, subscriber string, ex
 	}).Decode(&balance))
 	require.Equal(t, strconv.FormatInt(expected, 10), balance.Quota)
 }
+
+// captureClosedCDRs records every non-normal closing cause written.
+func captureClosedCDRs(p *Processor) *[]int64 {
+	var causes []int64
+	p.cdrWriter = func(_ string, records []*cdrType.CHFRecord) error {
+		for _, record := range records {
+			if cause := record.ChargingFunctionRecord.CauseForRecClosing.Value; cause != 0 {
+				causes = append(causes, cause)
+			}
+		}
+		return nil
+	}
+	return &causes
+}
