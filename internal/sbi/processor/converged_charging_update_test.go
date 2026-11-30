@@ -46,6 +46,30 @@ func TestChargingDataUpdateRejectsUnknownChargingDataRef(t *testing.T) {
 	require.Equal(t, "CONTEXT_NOT_FOUND", problemDetails.Cause)
 }
 
+func TestOpenCDRPartialRecordSequencePerSession(t *testing.T) {
+	ue := &chf_context.ChfUe{Cdr: make(map[string]*cdrType.CHFRecord)}
+	p := &Processor{}
+	req := models.Chf_ConvCharging_ChargingDataRequest{
+		NfConsumerIdentification: &models.Chf_ConvCharging_NFIdentification{NodeFunctionality: "SMF"},
+	}
+	for _, id := range []string{"A", "B"} {
+		record, err := p.OpenCDR(req, ue, id, false)
+		require.NoError(t, err)
+		require.Nil(t, record.ChargingFunctionRecord.RecordSequenceNumber)
+		ue.Cdr[id] = record
+	}
+	for _, step := range []struct {
+		id   string
+		want int64
+	}{{"A", 1}, {"A", 2}, {"B", 1}, {"A", 3}, {"B", 2}} {
+		record, err := p.OpenCDR(req, ue, step.id, true)
+		require.NoError(t, err)
+		require.NotNil(t, record.ChargingFunctionRecord.RecordSequenceNumber)
+		require.Equal(t, step.want, *record.ChargingFunctionRecord.RecordSequenceNumber, step.id)
+		ue.Cdr[step.id] = record
+	}
+}
+
 func TestOpenCDRPartialRecordReturnsErrorWhenSessionMissing(t *testing.T) {
 	p := &Processor{}
 

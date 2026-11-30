@@ -44,9 +44,11 @@ func (p *Processor) OpenCDR(
 			return nil, fmt.Errorf("charging session[%s] has invalid CDR", sessionId)
 		}
 
-		partialRecordSeqNum := self.RecordSequenceNumber[sessionId]
-		partialRecordSeqNum++
-		cdr.ChargingFunctionRecord.RecordSequenceNumber = &(partialRecordSeqNum)
+		next := int64(1)
+		if previous := cdr.ChargingFunctionRecord.RecordSequenceNumber; previous != nil {
+			next = *previous + 1
+		}
+		cdr.ChargingFunctionRecord.RecordSequenceNumber = &next
 
 		return cdr, nil
 	}
