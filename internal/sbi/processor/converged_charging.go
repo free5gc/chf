@@ -553,11 +553,13 @@ type chargingGap struct {
 	Err         error
 }
 
-// TS 32.291 6.1.6.3.x ResultCode of one rating group in multipleUnitInformation.
+// TS 32.291 6.1.6.3.14 ResultCode of one rating group in multipleUnitInformation.
+// USER_UNKNOWN is "included for backwards compatibility, shall not be used";
+// a missing account is an end-user restriction, END_USER_SERVICE_DENIED.
 func (g chargingGap) unitInformation() models.Chf_ConvCharging_MultipleUnitInformation {
 	code := models.Chf_ConvCharging_ResultCode_RATING_FAILED
 	if errors.Is(g.Err, charging.ErrAccountNotFound) {
-		code = models.Chf_ConvCharging_ResultCode_USER_UNKNOWN
+		code = models.Chf_ConvCharging_ResultCode_END_USER_SERVICE_DENIED
 	}
 	return models.Chf_ConvCharging_MultipleUnitInformation{
 		ResultCode: code, RatingGroup: g.RatingGroup, UPFID: g.UPFID,

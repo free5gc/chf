@@ -550,7 +550,7 @@ func TestChargingUpdateReportsMissingRatingGroupsAndCompletes(t *testing.T) {
 		err  error
 		code models.Chf_ConvCharging_ResultCode
 	}{
-		{"account", charging.ErrAccountNotFound, models.Chf_ConvCharging_ResultCode_USER_UNKNOWN},
+		{"account", charging.ErrAccountNotFound, models.Chf_ConvCharging_ResultCode_END_USER_SERVICE_DENIED},
 		{"rating", charging.ErrChargingDataNotFound, models.Chf_ConvCharging_ResultCode_RATING_FAILED},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -665,4 +665,40 @@ func TestChargingReleaseRejectsMissingTariffWithoutDebit(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
 	require.Contains(t, response.Body.String(), "CHARGING_FAILED")
 	require.Zero(t, calls.Load())
+}
+
+// M1: the SMF (requestFreshQuota) asks for credit after an abandoned Update
+// with a zero-volume online used-unit container and a RequestedUnit. The CHF
+// must grant quota for that shape; an entry without any online container is
+// not under credit control and gets nothing.
+func TestChargingCreditOnlyRequestAfterAbandonedUpdateIsGranted(t *testing.T) {
+	p, request, ref := chargingRequestSession(t)
+	p.accountDebit = grantQuotaRequest
+	request.MultipleUnitUsage = []models.Chf_ConvCharging_MultipleUnitUsage{onlineQuotaUsage("upf-a", 40, true)}
+	response, problem := p.ChargingDataUpdate(request, ref)
+	require.Nil(t, problem)
+	require.Len(t, response.MultipleUnitInformation, 1)
+
+	creditOnly := models.Chf_ConvCharging_MultipleUnitUsage{
+		RatingGroup: 10, UPFID: "upf-a",
+		UsedUnitContainer: []models.Chf_ConvCharging_UsedUnitContainer{{
+			QuotaManagementIndicator: models.Chf_ConvCharging_QuotaManagementIndicator_ONLINE_CHARGING,
+		}},
+		RequestedUnit: &models.Chf_ConvCharging_RequestedUnit{TotalVolume: 100, UplinkVolume: 100, DownlinkVolume: 100},
+	}
+	request.InvocationSequenceNumber++
+	request.MultipleUnitUsage = []models.Chf_ConvCharging_MultipleUnitUsage{creditOnly}
+	response, problem = p.ChargingDataUpdate(request, ref)
+	require.Nil(t, problem)
+	require.Len(t, response.MultipleUnitInformation, 1)
+	require.NotNil(t, response.MultipleUnitInformation[0].GrantedUnit, "credit-only request got no quota")
+	require.Equal(t, uint64(100), response.MultipleUnitInformation[0].GrantedUnit.TotalVolume)
+
+	// The shape without a used-unit container is skipped by the CHF.
+	creditOnly.UsedUnitContainer = nil
+	request.InvocationSequenceNumber++
+	request.MultipleUnitUsage = []models.Chf_ConvCharging_MultipleUnitUsage{creditOnly}
+	response, problem = p.ChargingDataUpdate(request, ref)
+	require.Nil(t, problem)
+	require.Empty(t, response.MultipleUnitInformation)
 }
