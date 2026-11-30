@@ -374,10 +374,24 @@ func (p *Processor) ChargingDataUpdate(
 	applyPendingRecharges(ue, record)
 
 	// Online charging: Rate, Account, Reservation
+	var missing []chargingGap
 	responseBody, partialRecord, reservationErr := p.BuildConvergedChargingDataUpdateResopone(
-		chargingData, chargingSessionId, record)
+		chargingData, chargingSessionId, record, &missing)
 	if reservationErr != nil {
 		return nil, p.failChargingRequest(record, reservationErr)
+	}
+	if len(missing) > 0 {
+		if !record.Retry && len(record.SettlementPlan.Outcomes) == 0 {
+			// Nothing was settled: CHARGING_FAILED without any effect.
+			return nil, p.failChargingRequest(record, missing[0].Err)
+		}
+		// Missing data does not appear by retrying. Settle the other rating
+		// groups and report each missing one, so the invocation completes and
+		// the session is not fenced.
+		for _, gap := range missing {
+			responseBody.MultipleUnitInformation = append(responseBody.MultipleUnitInformation,
+				gap.unitInformation())
+		}
 	}
 
 	if err := p.applyChargingCDR(ue, record, partialRecord, false); err != nil {
@@ -439,7 +453,7 @@ func (p *Processor) ChargingDataRelease(
 		return problem
 	}
 	applyPendingRecharges(ue, record)
-	var missing []int32
+	var missing []chargingGap
 	if _, _, err := p.sessionChargingReservation(chargingData, chargingSessionId, record, &missing); err != nil {
 		return p.failChargingRequest(record, err)
 	}
@@ -455,9 +469,13 @@ func (p *Processor) ChargingDataRelease(
 	}
 	if len(missing) > 0 {
 		// Final: the resource is closed, so a retry replays this answer.
+		groups := make([]int32, 0, len(missing))
+		for _, gap := range missing {
+			groups = append(groups, gap.RatingGroup)
+		}
 		problem = p.rejectChargingRequest(record, chargingFailed(fmt.Errorf(
 			"%w: rating groups %v were not settled; other usage was settled and the CDR closed",
-			charging.ErrChargingDataNotFound, missing)))
+			charging.ErrChargingDataNotFound, groups)))
 		retireChargingResource(ue, chargingSessionId)
 		return problem
 	}
@@ -483,11 +501,12 @@ func (p *Processor) BuildOnlineChargingDataCreateResopone(
 
 func (p *Processor) BuildConvergedChargingDataUpdateResopone(
 	chargingData models.Chf_ConvCharging_ChargingDataRequest, chargingSessionId string, record *charging.Record,
+	missing *[]chargingGap,
 ) (models.Chf_ConvCharging_ChargingDataResponse, bool, error) {
 	logger.ChargingdataPostLog.Info("In BuildConvergedChargingDataUpdateResopone")
 
 	multipleUnitInformation, partialRecord, err := p.sessionChargingReservation(
-		chargingData, chargingSessionId, record, nil)
+		chargingData, chargingSessionId, record, missing)
 
 	responseBody := models.Chf_ConvCharging_ChargingDataResponse{
 		MultipleUnitInformation: multipleUnitInformation,
@@ -526,11 +545,30 @@ func unitCostOf(response *charging_datatype.ServiceUsageResponse) (uint32, error
 }
 
 // 32.296 6.2.2.3.1: Service usage request method with reservation
-// When missing is not nil (a final report), an entry without rating or account
-// data is skipped and its rating group recorded; the other entries still settle.
+// chargingGap is an entry that could not be rated or debited because its
+// rating or account data is missing. Its account request was refused.
+type chargingGap struct {
+	RatingGroup int32
+	UPFID       string
+	Err         error
+}
+
+// TS 32.291 6.1.6.3.x ResultCode of one rating group in multipleUnitInformation.
+func (g chargingGap) unitInformation() models.Chf_ConvCharging_MultipleUnitInformation {
+	code := models.Chf_ConvCharging_ResultCode_RATING_FAILED
+	if errors.Is(g.Err, charging.ErrAccountNotFound) {
+		code = models.Chf_ConvCharging_ResultCode_USER_UNKNOWN
+	}
+	return models.Chf_ConvCharging_MultipleUnitInformation{
+		ResultCode: code, RatingGroup: g.RatingGroup, UPFID: g.UPFID,
+	}
+}
+
+// When missing is not nil, an entry without rating or account data is skipped
+// and recorded; the other entries still settle.
 func (p *Processor) sessionChargingReservation(
 	chargingData models.Chf_ConvCharging_ChargingDataRequest, chargingSessionId string, record *charging.Record,
-	missing *[]int32,
+	missing *[]chargingGap,
 ) ([]models.Chf_ConvCharging_MultipleUnitInformation, bool, error) {
 	var multipleUnitInformation []models.Chf_ConvCharging_MultipleUnitInformation
 	var partialRecord bool
@@ -927,7 +965,9 @@ func (p *Processor) sessionChargingReservation(
 			// A final report settles every other entry. This one cannot be rated
 			// or debited, and its account request was refused, so drop its step.
 			logger.ChargingdataPostLog.Errorf("Settle without rating group %d: %v", unitUsage.RatingGroup, entryErr)
-			*missing = append(*missing, unitUsage.RatingGroup)
+			*missing = append(*missing, chargingGap{
+				RatingGroup: unitUsage.RatingGroup, UPFID: unitUsage.UPFID, Err: entryErr,
+			})
 			if record != nil && record.SettlementPlan != nil {
 				delete(record.SettlementPlan.Steps, strconv.Itoa(unitUsageNum))
 			}

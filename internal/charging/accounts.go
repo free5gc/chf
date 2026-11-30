@@ -21,6 +21,9 @@ import (
 // ErrChargingDataNotFound identifies a missing subscriber rating or balance record.
 var ErrChargingDataNotFound = errors.New("charging data not found")
 
+// ErrAccountNotFound is the balance-record case of ErrChargingDataNotFound.
+var ErrAccountNotFound = fmt.Errorf("%w: no account", ErrChargingDataNotFound)
+
 type account struct {
 	ID    any    `bson:"_id"`
 	Quota string `bson:"quota"`
@@ -271,8 +274,8 @@ func (a *Accounts) Apply(
 		var balance account
 		if err = a.policies.FindOne(opCtx, filter).Decode(&balance); err != nil {
 			if errors.Is(err, mongo.ErrNoDocuments) {
-				return nil, fmt.Errorf("%w: no account for subscriber %s rating group %d",
-					ErrChargingDataNotFound, subscriber, ratingGroup)
+				return nil, fmt.Errorf("%w for subscriber %s rating group %d",
+					ErrAccountNotFound, subscriber, ratingGroup)
 			}
 			return nil, err
 		}

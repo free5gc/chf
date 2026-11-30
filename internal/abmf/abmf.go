@@ -89,8 +89,8 @@ func validateAccountAnswer(
 	}
 	switch response.ResultCode {
 	case charging_code.DiameterUserUnknown:
-		return fmt.Errorf("%w: no account for rating group %d",
-			charging.ErrChargingDataNotFound, request.MultipleServicesCreditControl.RatingGroup)
+		return fmt.Errorf("%w for rating group %d",
+			charging.ErrAccountNotFound, request.MultipleServicesCreditControl.RatingGroup)
 	case diam.TooBusy:
 		// The ABMF refused the operation before touching the account.
 		return fmt.Errorf("%w: ABMF too busy for rating group %d",

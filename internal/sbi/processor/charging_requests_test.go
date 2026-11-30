@@ -540,35 +540,69 @@ func TestChargingUpdateMissingDataReleasesInvocationFence(t *testing.T) {
 	require.Equal(t, http.StatusNoContent, released.Code, released.Body.String())
 }
 
-// Once an account changed, the result is uncertain: answer 5xx so the consumer
-// retries the same invocation, which resumes instead of debiting again.
-func TestChargingMissingDataAfterDebitAwaitsSameInvocation(t *testing.T) {
-	p, request, ref := chargingRequestSession(t)
-	var calls atomic.Int32
-	missing := true
-	p.accountDebit = func(ue *chf_context.ChfUe, r *charging_datatype.AccountDebitRequest) (
-		*charging_datatype.AccountDebitResponse, error,
-	) {
-		calls.Add(1)
-		if missing && r.MultipleServicesCreditControl.RatingGroup == 20 {
-			return nil, charging.ErrChargingDataNotFound
-		}
-		return grantQuotaRequest(ue, r)
-	}
-	second := onlineQuotaUsage("upf-a", 0, true)
-	second.RatingGroup = 20
-	request.MultipleUnitUsage = []models.Chf_ConvCharging_MultipleUnitUsage{
-		onlineQuotaUsage("upf-a", 0, true), second,
-	}
-	response := chargingAPIResponse(t, p, request, ref, chargingUpdateOperation)
-	require.Equal(t, http.StatusInternalServerError, response.Code, response.Body.String())
-	require.Equal(t, int32(2), calls.Load())
+// X3: missing data does not appear by retrying. When another rating group was
+// already debited, the Update settles it and reports the missing one per rating
+// group (TS 32.291 resultCode), completing the invocation so the session is not
+// fenced. The data is never restored here.
+func TestChargingUpdateReportsMissingRatingGroupsAndCompletes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		code models.Chf_ConvCharging_ResultCode
+	}{
+		{"account", charging.ErrAccountNotFound, models.Chf_ConvCharging_ResultCode_USER_UNKNOWN},
+		{"rating", charging.ErrChargingDataNotFound, models.Chf_ConvCharging_ResultCode_RATING_FAILED},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, request, ref := chargingRequestSession(t)
+			var debited []int32
+			p.accountDebit = func(ue *chf_context.ChfUe, r *charging_datatype.AccountDebitRequest) (
+				*charging_datatype.AccountDebitResponse, error,
+			) {
+				if tc.name == "account" && r.MultipleServicesCreditControl.RatingGroup == 20 {
+					return nil, tc.err
+				}
+				debited = append(debited, int32(r.MultipleServicesCreditControl.RatingGroup))
+				return grantQuotaRequest(ue, r)
+			}
+			rating := fixedQuotaRating(1)
+			p.serviceUsage = func(ue *chf_context.ChfUe, r *charging_datatype.ServiceUsageRequest) (
+				*charging_datatype.ServiceUsageResponse, error,
+			) {
+				if tc.name == "rating" && r.ServiceRating.ServiceIdentifier == 20 {
+					return nil, tc.err
+				}
+				return rating(ue, r)
+			}
+			second := onlineQuotaUsage("upf-a", 0, true)
+			second.RatingGroup = 20
+			request.MultipleUnitUsage = []models.Chf_ConvCharging_MultipleUnitUsage{
+				onlineQuotaUsage("upf-a", 0, true), second,
+			}
+			response, problem := p.ChargingDataUpdate(request, ref)
+			require.Nil(t, problem)
+			require.Equal(t, []int32{10}, debited)
+			require.Len(t, response.MultipleUnitInformation, 2)
+			require.Equal(t, int32(10), response.MultipleUnitInformation[0].RatingGroup)
+			require.Equal(t, uint64(100), response.MultipleUnitInformation[0].GrantedUnit.TotalVolume)
+			require.Equal(t, int32(20), response.MultipleUnitInformation[1].RatingGroup)
+			require.Equal(t, tc.code, response.MultipleUnitInformation[1].ResultCode)
+			require.Nil(t, response.MultipleUnitInformation[1].GrantedUnit)
 
-	missing = false
-	request.RetransmissionIndicator = true
-	response = chargingAPIResponse(t, p, request, ref, chargingUpdateOperation)
-	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
-	require.Equal(t, int32(3), calls.Load(), "the applied entry is resumed, not debited again")
+			// A retransmission replays the completed answer without debiting again.
+			request.RetransmissionIndicator = true
+			replayed, problem := p.ChargingDataUpdate(request, ref)
+			require.Nil(t, problem)
+			require.Equal(t, response.MultipleUnitInformation, replayed.MultipleUnitInformation)
+			require.Equal(t, []int32{10}, debited)
+
+			// The session is not fenced: the next invocation is processed.
+			request.RetransmissionIndicator = false
+			request.InvocationSequenceNumber++
+			request.MultipleUnitUsage = []models.Chf_ConvCharging_MultipleUnitUsage{onlineQuotaUsage("upf-a", 100, false)}
+			require.Nil(t, p.ChargingDataRelease(request, ref))
+		})
+	}
 }
 
 // A final report settles the entries that have data and reports the rest.
