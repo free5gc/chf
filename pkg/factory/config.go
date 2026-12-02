@@ -86,9 +86,21 @@ type Configuration struct {
 	ReserveQuotaRatio   int32          `yaml:"reserveQuotaRatio,omitempty" valid:"optional"`
 	VolumeThresholdRate float32        `yaml:"volumeThresholdRate,omitempty" valid:"optional"`
 	QuotaValidityTime   int32          `yaml:"quotaValidityTime,omitempty" valid:"optional"`
-	RfDiameter          *Diameter      `yaml:"rfDiameter,omitempty" valid:"required"`
-	AbmfDiameter        *Diameter      `yaml:"abmfDiameter,omitempty" valid:"required"`
-	Cgf                 *Cgf           `yaml:"cgf,omitempty" valid:"required"`
+	// How long an invocation with an uncertain account result stays resumable
+	// by a retransmission with the same sequence number; afterwards its CDR is
+	// closed as an abnormal release. It MUST be smaller than the SMF's charging
+	// retry budget (default 70s), during which the SMF keeps retransmitting the
+	// same request after 5xx/503. Omitted/zero uses 60s.
+	// Write a duration with its unit (for example 60s): a bare number is
+	// nanoseconds and is rejected by the 10s lower bound.
+	ChargingRetryRetention time.Duration `yaml:"chargingRetryRetention,omitempty" valid:"optional"`
+	// AccountResultCapacity bounds the ABMF results retained for retries.
+	// Omitted/zero uses 16384. When full, account operations are refused with
+	// Diameter TOO_BUSY and the CHF answers 503 NF_CONGESTION.
+	AccountResultCapacity int       `yaml:"accountResultCapacity,omitempty" valid:"optional"`
+	RfDiameter            *Diameter `yaml:"rfDiameter,omitempty" valid:"required"`
+	AbmfDiameter          *Diameter `yaml:"abmfDiameter,omitempty" valid:"required"`
+	Cgf                   *Cgf      `yaml:"cgf,omitempty" valid:"required"`
 	// NfHeartBeatTimer is the fallback heartbeat interval in seconds, from 1 to
 	// 3600 as the NRF accepts. The interval the NRF assigns always wins.
 	NfHeartBeatTimer int32 `yaml:"nfHeartBeatTimer,omitempty" valid:"optional,range(1|3600)"`
@@ -100,9 +112,25 @@ type Logger struct {
 	ReportCaller bool   `yaml:"reportCaller" valid:"type(bool)"`
 }
 
+// Bounds of chargingRetryRetention; zero selects the default.
+const (
+	MinChargingRetryRetention = 10 * time.Second
+	MaxChargingRetryRetention = 10 * time.Minute
+)
+
 func (c *Configuration) validate() (bool, error) {
 	if c.NfInstanceId == "" {
 		c.NfInstanceId = uuid.New().String()
+	}
+
+	if retention := c.ChargingRetryRetention; retention != 0 &&
+		(retention < MinChargingRetryRetention || retention >= MaxChargingRetryRetention) {
+		return false, fmt.Errorf("chargingRetryRetention %s must be at least %s and less than %s; "+
+			"write a duration with its unit, such as 60s", retention, MinChargingRetryRetention,
+			MaxChargingRetryRetention)
+	}
+	if c.AccountResultCapacity < 0 {
+		return false, fmt.Errorf("accountResultCapacity must not be negative")
 	}
 
 	if sbi := c.Sbi; sbi != nil {
