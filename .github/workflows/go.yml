@@ -12,6 +12,17 @@ jobs:
     strategy:
       matrix:
         go: [ '1.26.2' ]
+    services:
+      mongodb:
+        image: mongo:7.0
+        ports:
+          - 127.0.0.1:27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping:1}).ok'"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      CHF_TEST_MONGO_URI: mongodb://127.0.0.1:27017
+      FREE5GC_TEST_MONGODB_URL: mongodb://127.0.0.1:27017
     steps:
     - uses: actions/checkout@v4
 
@@ -19,6 +30,16 @@ jobs:
       uses: actions/setup-go@v5
       with:
         go-version: ${{ matrix.go }}
+
+    - name: Check database imports
+      shell: bash
+      run: |
+        # snapshot.go encodes in-memory Diameter values. testutil supplies isolated test databases.
+        if git grep -nE '"(go.mongodb.org/mongo-driver|github.com/free5gc/util/mongoapi)' -- \
+          'internal/**/*.go' 'pkg/**/*.go' ':!**/*_test.go' ':!internal/db/mongodb/**' \
+          ':!internal/charging/snapshot.go' ':!internal/testutil/mongo.go'; then
+          exit 1
+        fi
 
     - name: Build
       run: go build -v ./...

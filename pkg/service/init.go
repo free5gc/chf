@@ -2,16 +2,20 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"runtime/debug"
 	"sync"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus"
 
 	"github.com/free5gc/chf/internal/cgf"
 	chf_context "github.com/free5gc/chf/internal/context"
+	"github.com/free5gc/chf/internal/db"
+	"github.com/free5gc/chf/internal/db/dbfactory"
 	"github.com/free5gc/chf/internal/logger"
 	"github.com/free5gc/chf/internal/sbi"
 	"github.com/free5gc/chf/internal/sbi/consumer"
@@ -30,6 +34,7 @@ var CHF *ChfApp
 var _ app.App = &ChfApp{}
 
 type ChfApp struct {
+	store  db.ChfDbOperation
 	chfCtx *chf_context.CHFContext
 	cfg    *factory.Config
 
@@ -85,6 +90,18 @@ func NewApp(ctx context.Context, cfg *factory.Config, tlsKeyLogPath string) (*Ch
 		); err != nil {
 			return nil, err
 		}
+	}
+
+	dbConfig, err := cfg.Configuration.DatabaseConfig()
+	if err != nil {
+		chf.cancel()
+		return nil, err
+	}
+	dbCtx, stop := context.WithTimeout(chf.ctx, 15*time.Second)
+	defer stop()
+	if chf.store, err = dbfactory.Open(dbCtx, dbConfig); err != nil {
+		chf.cancel()
+		return nil, fmt.Errorf("initialize CHF database: %w", err)
 	}
 
 	CHF = chf
@@ -173,6 +190,13 @@ func (c *ChfApp) SetReportCaller(reportCaller bool) {
 }
 
 func (a *ChfApp) Start() {
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := a.store.Close(ctx); err != nil {
+			logger.MainLog.Errorf("close CHF database: %v", err)
+		}
+	}()
 	logger.InitLog.Infoln("Server started")
 
 	if a.cfg.Configuration.Cgf.Enable {
@@ -182,10 +206,10 @@ func (a *ChfApp) Start() {
 	}
 
 	a.wg.Add(1)
-	rf.OpenServer(a.ctx, &a.wg)
+	rf.OpenServer(a.ctx, &a.wg, a.store)
 
 	a.wg.Add(1)
-	abmf.OpenServer(a.ctx, &a.wg)
+	abmf.OpenServer(a.ctx, &a.wg, a.store)
 
 	a.wg.Add(1)
 	go a.listenShutdownEvent()
