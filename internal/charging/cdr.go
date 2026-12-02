@@ -2,6 +2,7 @@ package charging
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/free5gc/chf/cdr/cdrType"
 )
@@ -26,8 +27,10 @@ type CDRFileState struct {
 // CDRProgress prevents a local retry from appending usage to the CDR twice.
 type CDRProgress struct {
 	Sequence int32
-	EventID  string
-	Closed   bool
+	// For an unnumbered SMF resource, the last accepted client invocation timestamp.
+	LegacyTime time.Time
+	EventID    string
+	Closed     bool
 }
 
 func CDRIdentity(record *cdrType.CHFRecord) (string, error) {

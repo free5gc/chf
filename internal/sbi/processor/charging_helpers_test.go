@@ -95,9 +95,9 @@ func chargingAPIResponse(
 	ctx, _ := gin.CreateTestContext(recorder)
 	switch operation {
 	case chargingUpdateOperation:
-		p.HandleChargingdataUpdate(ctx, request, ref)
+		p.HandleChargingdataUpdate(ctx, request, ref, false)
 	case chargingReleaseOperation:
-		p.HandleChargingdataRelease(ctx, request, ref)
+		p.HandleChargingdataRelease(ctx, request, ref, false)
 	default:
 		t.Fatalf("unknown operation %s", operation)
 	}

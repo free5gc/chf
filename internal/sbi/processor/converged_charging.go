@@ -156,11 +156,11 @@ func (p *Processor) SendChargingNotification(
 
 func (p *Processor) HandleChargingdataInitial(
 	c *gin.Context,
-	chargingdata models.Chf_ConvCharging_ChargingDataRequest,
+	chargingdata models.Chf_ConvCharging_ChargingDataRequest, sequenceMissing bool,
 ) {
 	logger.ChargingdataPostLog.Infof("HandleChargingdataInitial")
 
-	response, locationURI, problemDetails := p.ChargingDataCreate(chargingdata)
+	response, locationURI, problemDetails := p.ChargingDataCreate(chargingdata, sequenceMissing)
 
 	if response != nil {
 		c.Header("Location", locationURI)
@@ -182,11 +182,11 @@ func (p *Processor) HandleChargingdataInitial(
 func (p *Processor) HandleChargingdataUpdate(
 	c *gin.Context,
 	chargingdata models.Chf_ConvCharging_ChargingDataRequest,
-	chargingSessionId string,
+	chargingSessionId string, sequenceMissing bool,
 ) {
 	logger.ChargingdataPostLog.Infof("HandleChargingdataUpdate")
 
-	response, problemDetails := p.ChargingDataUpdate(chargingdata, chargingSessionId)
+	response, problemDetails := p.chargingDataUpdate(chargingdata, chargingSessionId, sequenceMissing)
 
 	if response != nil {
 		c.JSON(http.StatusOK, response)
@@ -207,11 +207,11 @@ func (p *Processor) HandleChargingdataUpdate(
 func (p *Processor) HandleChargingdataRelease(
 	c *gin.Context,
 	chargingdata models.Chf_ConvCharging_ChargingDataRequest,
-	chargingSessionId string,
+	chargingSessionId string, sequenceMissing bool,
 ) {
 	logger.ChargingdataPostLog.Infof("HandleChargingdateRelease")
 
-	problemDetails := p.ChargingDataRelease(chargingdata, chargingSessionId)
+	problemDetails := p.chargingDataRelease(chargingdata, chargingSessionId, sequenceMissing)
 	if problemDetails == nil {
 		c.Status(http.StatusNoContent)
 		return
@@ -221,7 +221,7 @@ func (p *Processor) HandleChargingdataRelease(
 }
 
 func (p *Processor) ChargingDataCreate(
-	chargingData models.Chf_ConvCharging_ChargingDataRequest,
+	chargingData models.Chf_ConvCharging_ChargingDataRequest, sequenceMissing bool,
 ) (
 	*models.Chf_ConvCharging_ChargingDataResponse,
 	string, *models.ProblemDetails,
@@ -303,7 +303,11 @@ func (p *Processor) ChargingDataCreate(
 	if ue.CDRProgress == nil {
 		ue.CDRProgress = make(map[string]charging.CDRProgress)
 	}
-	ue.CDRProgress[chargingSessionId] = charging.CDRProgress{Closed: chargingData.OneTimeEvent}
+	progress := charging.CDRProgress{Closed: chargingData.OneTimeEvent}
+	if sequenceMissing && legacySMFInvocation(chargingData) {
+		progress.LegacyTime = chargingData.InvocationTimeStamp.UTC()
+	}
+	ue.CDRProgress[chargingSessionId] = progress
 	if err = mergeCDRRecords(ue, []*cdrType.CHFRecord{cdr}); err != nil {
 		return nil, "", chargingProblem(err)
 	}
@@ -337,7 +341,13 @@ func (p *Processor) ChargingDataCreate(
 func (p *Processor) ChargingDataUpdate(
 	chargingData models.Chf_ConvCharging_ChargingDataRequest, chargingSessionId string,
 ) (*models.Chf_ConvCharging_ChargingDataResponse, *models.ProblemDetails) {
-	record, problem := p.beginChargingRequest(chargingData, chargingSessionId, chargingUpdateOperation)
+	return p.chargingDataUpdate(chargingData, chargingSessionId, false)
+}
+
+func (p *Processor) chargingDataUpdate(
+	chargingData models.Chf_ConvCharging_ChargingDataRequest, chargingSessionId string, sequenceMissing bool,
+) (*models.Chf_ConvCharging_ChargingDataResponse, *models.ProblemDetails) {
+	record, problem := p.beginChargingRequest(chargingData, chargingSessionId, chargingUpdateOperation, sequenceMissing)
 	if problem != nil {
 		return nil, problem
 	}
@@ -424,7 +434,13 @@ func (p *Processor) ChargingDataUpdate(
 func (p *Processor) ChargingDataRelease(
 	chargingData models.Chf_ConvCharging_ChargingDataRequest, chargingSessionId string,
 ) *models.ProblemDetails {
-	record, problem := p.beginChargingRequest(chargingData, chargingSessionId, chargingReleaseOperation)
+	return p.chargingDataRelease(chargingData, chargingSessionId, false)
+}
+
+func (p *Processor) chargingDataRelease(
+	chargingData models.Chf_ConvCharging_ChargingDataRequest, chargingSessionId string, sequenceMissing bool,
+) *models.ProblemDetails {
+	record, problem := p.beginChargingRequest(chargingData, chargingSessionId, chargingReleaseOperation, sequenceMissing)
 	if problem != nil {
 		return problem
 	}
@@ -712,8 +728,11 @@ func (p *Processor) sessionChargingReservation(
 				UserName:       datatype.OctetString(self.Name),
 			}
 
-			accountID, identityErr := charging.Digest(
-				[]any{chargingSessionId, chargingData.InvocationSequenceNumber, unitUsageNum})
+			var invocation any = chargingData.InvocationSequenceNumber
+			if record != nil && !record.LegacyTime.IsZero() {
+				invocation = record.LegacyTime
+			}
+			accountID, identityErr := charging.Digest([]any{chargingSessionId, invocation, unitUsageNum})
 			if identityErr != nil {
 				return identityErr
 			}
