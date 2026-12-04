@@ -622,7 +622,6 @@ func (p *Processor) sessionChargingReservation(
 				return nil
 			}
 			var totalUsedUnit uint64
-			var finalUnitIndication models.Chf_ConvCharging_FinalUnitIndication
 			creditControl := false
 
 			rg := unitUsage.RatingGroup
@@ -640,10 +639,11 @@ func (p *Processor) sessionChargingReservation(
 			thresholdIndex := -1
 			var previousThreshold uint64
 
+			// TS 32.291: finalUnitIndication, with its mandatory finalUnitAction,
+			// comes only with the final units (FinalUnitInformation below).
 			unitInformation := models.Chf_ConvCharging_MultipleUnitInformation{
-				UPFID:               unitUsage.UPFID,
-				FinalUnitIndication: &finalUnitIndication,
-				RatingGroup:         rg,
+				UPFID:       unitUsage.UPFID,
+				RatingGroup: rg,
 			}
 
 			for _, usedUnit := range unitUsage.UsedUnitContainer {
