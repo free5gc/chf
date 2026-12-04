@@ -245,11 +245,61 @@ func TestOpenCDRPartialRecordSequencePerSession(t *testing.T) {
 	for _, step := range []struct {
 		id   string
 		want int64
-	}{{"A", 1}, {"A", 2}, {"B", 1}, {"A", 3}, {"B", 2}} {
+	}{{"A", 2}, {"A", 3}, {"B", 2}, {"A", 4}, {"B", 3}} {
+		closed := ue.Cdr[step.id]
+		require.NoError(t, p.CloseCDR(closed, true))
 		record, err := p.OpenCDR(req, ue, step.id, true)
 		require.NoError(t, err)
 		require.NotNil(t, record.ChargingFunctionRecord.RecordSequenceNumber)
+		require.NotSame(t, closed.ChargingFunctionRecord, record.ChargingFunctionRecord)
+		require.Equal(t, step.want-1, *closed.ChargingFunctionRecord.RecordSequenceNumber)
 		require.Equal(t, step.want, *record.ChargingFunctionRecord.RecordSequenceNumber, step.id)
 		ue.Cdr[step.id] = record
 	}
+}
+
+func TestPartialCDRSequenceOnDisk(t *testing.T) {
+	p, request, ref := chargingRequestSession(t)
+	p.accountDebit = grantQuotaRequest
+	request.MultipleUnitUsage = []models.Chf_ConvCharging_MultipleUnitUsage{onlineQuotaUsage("upf-a", 10, true)}
+	request.Triggers = []models.Chf_ConvCharging_Trigger{{
+		TriggerType:     models.Chf_ConvCharging_TriggerType_VOLUME_LIMIT,
+		TriggerCategory: models.Chf_ConvCharging_TriggerCategory_IMMEDIATE_REPORT,
+	}}
+	file := buildCdrFileName(request.SubscriberIdentifier)
+	for seq := 1; seq <= 2; seq++ {
+		request.InvocationSequenceNumber++
+		_, problem := p.ChargingDataUpdate(request, ref)
+		require.Nil(t, problem)
+		// Replay the same request before reading the file to check idempotency.
+		_, problem = p.ChargingDataUpdate(request, ref)
+		require.Nil(t, problem)
+		records := decodeCDRFile(t, file)
+		require.Len(t, records, seq+1)
+		for i, record := range records {
+			fields := record.ChargingFunctionRecord
+			require.NotNil(t, fields.RecordSequenceNumber)
+			require.EqualValues(t, i+1, *fields.RecordSequenceNumber)
+			if i < seq {
+				require.EqualValues(t, 1, fields.CauseForRecClosing.Value)
+				require.Len(t, fields.ListOfMultipleUnitUsage, 1)
+			} else {
+				require.Zero(t, fields.CauseForRecClosing.Value)
+				require.Empty(t, fields.ListOfMultipleUnitUsage)
+			}
+		}
+	}
+	request.InvocationSequenceNumber++
+	request.Triggers = nil
+	request.MultipleUnitUsage = []models.Chf_ConvCharging_MultipleUnitUsage{onlineQuotaUsage("upf-a", 7, false)}
+	require.Nil(t, p.ChargingDataRelease(request, ref))
+	records := decodeCDRFile(t, file)
+	require.Len(t, records, 3)
+	for i, record := range records {
+		require.NotNil(t, record.ChargingFunctionRecord.RecordSequenceNumber)
+		require.EqualValues(t, i+1, *record.ChargingFunctionRecord.RecordSequenceNumber)
+	}
+	volume, entries := cdrUsageTotals(records)
+	require.EqualValues(t, 27, volume)
+	require.Equal(t, 3, entries)
 }
