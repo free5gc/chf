@@ -36,7 +36,8 @@ func CDRIdentity(record *cdrType.CHFRecord) (string, error) {
 		return "", fmt.Errorf("CDR has no charging resource identity")
 	}
 	cdr := record.ChargingFunctionRecord
-	sequence := int64(0)
+	// The unnumbered active record and its first partial close are the same segment.
+	sequence := int64(1)
 	if cdr.RecordSequenceNumber != nil {
 		sequence = *cdr.RecordSequenceNumber
 	}

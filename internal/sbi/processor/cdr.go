@@ -51,13 +51,7 @@ func (p *Processor) OpenCDR(
 			return nil, fmt.Errorf("charging session[%s] has invalid CDR", sessionId)
 		}
 
-		next := int64(1)
-		if previous := cdr.ChargingFunctionRecord.RecordSequenceNumber; previous != nil {
-			next = *previous + 1
-		}
-		cdr.ChargingFunctionRecord.RecordSequenceNumber = &next
-
-		return cdr, nil
+		return nextPartialCDR(cdr, time.Now())
 	}
 
 	chfCdr.RecordType = cdrType.RecordType{
@@ -316,7 +310,7 @@ func (p *Processor) CloseCDR(record *cdrType.CHFRecord, partial bool) error {
 	// listofDownstreamNodeChange	 (59)
 	if partial {
 		if chfCdr.RecordSequenceNumber == nil {
-			sequence := int64(0)
+			sequence := int64(1)
 			chfCdr.RecordSequenceNumber = &sequence
 		}
 		chfCdr.CauseForRecClosing = cdrType.CauseForRecClosing{Value: 1}
@@ -601,32 +595,44 @@ func (p *Processor) rotateCDR(change *cdrChange) error {
 		return err
 	}
 	change.Closed = append(change.Closed, change.After.Current)
-	body, err := charging.EncodeSnapshot(change.After.Current)
+	next, err := nextPartialCDR(change.After.Current, change.stamp)
 	if err != nil {
 		return err
 	}
+	change.After.Current = next
+	return nil
+}
+
+func nextPartialCDR(closed *cdrType.CHFRecord, stamp time.Time) (*cdrType.CHFRecord, error) {
+	body, err := charging.EncodeSnapshot(closed)
+	if err != nil {
+		return nil, err
+	}
 	var next cdrType.CHFRecord
 	if err = charging.DecodeSnapshot(body, &next); err != nil {
-		return err
+		return nil, err
 	}
 	record := next.ChargingFunctionRecord
-	sequence := *record.RecordSequenceNumber
+	var sequence int64
+	if record.RecordSequenceNumber != nil {
+		sequence = *record.RecordSequenceNumber
+	}
 	if sequence == math.MaxInt64 {
-		return fmt.Errorf("CDR sequence exhausted")
+		return nil, fmt.Errorf("CDR sequence exhausted")
 	}
 	sequence++
 	record.RecordSequenceNumber = &sequence
 	record.ListOfMultipleUnitUsage, record.Triggers = nil, nil
+	record.Duration.Value = 0
 	record.CauseForRecClosing.Value = 0
-	record.RecordOpeningTime = cdrConvert.TimeStampToCdr(&change.stamp)
+	record.RecordOpeningTime = cdrConvert.TimeStampToCdr(&stamp)
 	self := chf_context.GetSelf()
 	self.Lock()
 	self.LocalRecordSequenceNumber++
 	local := int64(self.LocalRecordSequenceNumber)
 	self.Unlock()
 	record.LocalRecordSequenceNumber = &cdrType.LocalSequenceNumber{Value: local}
-	change.After.Current = &next
-	return nil
+	return &next, nil
 }
 
 // Keep local CDR progress so retrying a failed file write does not append usage twice.
