@@ -6,6 +6,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
 )
 
@@ -56,4 +57,47 @@ func TestValidateChargingDataCreateRequest(t *testing.T) {
 			require.Nil(t, problem)
 		})
 	}
+}
+
+func TestInitialInvocationSequenceNumber(t *testing.T) {
+	for _, tc := range []struct {
+		number   int32
+		event    bool
+		rejected bool
+	}{
+		{number: 0},
+		{number: 1},
+		{number: 2, rejected: true},
+		{number: -1, rejected: true},
+		{number: 2, event: true}, // clause 5.5.1.2 names only the Initial
+	} {
+		problem := ValidateChargingDataCreateRequest(models.Chf_ConvCharging_ChargingDataRequest{
+			SubscriberIdentifier: "imsi-208930000000003",
+			NfConsumerIdentification: &models.Chf_ConvCharging_NFIdentification{
+				NFName: "smf", NodeFunctionality: models.Chf_ConvCharging_NodeFunctionality_SMF,
+			},
+			InvocationSequenceNumber: tc.number,
+			OneTimeEvent:             tc.event,
+		})
+		if !tc.rejected {
+			require.Nil(t, problem, "number %d, event %t", tc.number, tc.event)
+			continue
+		}
+		require.NotNil(t, problem, "number %d", tc.number)
+		require.Equal(t, http.StatusBadRequest, int(problem.Status))
+		require.Equal(t, "MANDATORY_IE_INCORRECT", problem.Cause)
+		require.Equal(t, []models.InvalidParam{{
+			Param: "/invocationSequenceNumber", Reason: problem.Detail,
+		}}, problem.InvalidParams)
+	}
+}
+
+func TestInitialWithoutInvocationSequenceNumber(t *testing.T) {
+	var request models.Chf_ConvCharging_ChargingDataRequest
+	require.NoError(t, openapi.Deserialize(&request, []byte(`{
+		"subscriberIdentifier": "imsi-208930000000003",
+		"nfConsumerIdentification": {"nodeFunctionality": "SMF", "nFName": "smf"},
+		"invocationTimeStamp": "2026-12-07T10:00:00Z"
+	}`), "application/json"))
+	require.Nil(t, ValidateChargingDataCreateRequest(request))
 }
