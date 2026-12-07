@@ -18,6 +18,7 @@ package rf
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log"
 	"math"
 	_ "net/http/pprof"
@@ -30,28 +31,19 @@ import (
 	"github.com/fiorix/go-diameter/diam/datatype"
 	"github.com/fiorix/go-diameter/diam/dict"
 	"github.com/fiorix/go-diameter/diam/sm"
-	"go.mongodb.org/mongo-driver/bson"
 
 	charging_code "github.com/free5gc/chf/ccs_diameter/code"
 	charging_datatype "github.com/free5gc/chf/ccs_diameter/datatype"
 	charging_dict "github.com/free5gc/chf/ccs_diameter/dict"
+	"github.com/free5gc/chf/internal/db"
 	"github.com/free5gc/chf/internal/logger"
 	"github.com/free5gc/chf/pkg/factory"
-	"github.com/free5gc/util/mongoapi"
 )
 
-const chargingDatasColl = "policyData.ues.chargingData"
-
-func OpenServer(ctx context.Context, wg *sync.WaitGroup) {
+func OpenServer(ctx context.Context, wg *sync.WaitGroup, store db.ChfDbOperation) {
 	// Load our custom dictionary on top of the default one, which
 	// always have the Base Protocol (RFC6733) and Credit Control
 	// Application (RFC4006).
-	mongodb := factory.ChfConfig.Configuration.Mongodb
-	// Connect to MongoDB
-	if err := mongoapi.SetMongoDB(mongodb.Name, mongodb.Url); err != nil {
-		logger.InitLog.Errorf("InitpcfContext err: %+v", err)
-		return
-	}
 
 	err := dict.Default.Load(bytes.NewReader([]byte(charging_dict.RateDictionary)))
 	if err != nil {
@@ -67,7 +59,7 @@ func OpenServer(ctx context.Context, wg *sync.WaitGroup) {
 
 	// Create the state machine (mux) and set its message handlers.
 	mux := sm.New(settings)
-	mux.Handle("SUR", handleSUR())
+	mux.Handle("SUR", handleSUR(ctx, store))
 	mux.HandleFunc("ALL", handleALL) // Catch all.
 
 	// Print error reports.
@@ -137,7 +129,7 @@ func buildTaffif(unitCostStr string) *charging_datatype.MonetaryTariff {
 	}
 }
 
-func handleSUR() diam.HandlerFunc {
+func handleSUR(ctx context.Context, store db.ChfDbOperation) diam.HandlerFunc {
 	return func(c diam.Conn, m *diam.Message) {
 		var sur charging_datatype.ServiceUsageRequest
 		var subscriberId string
@@ -157,12 +149,11 @@ func handleSUR() diam.HandlerFunc {
 		}
 		// // Retrieve tarrif information from database
 
-		filter := bson.M{"ueId": subscriberId, "ratingGroup": rg}
 		sua := charging_datatype.ServiceUsageResponse{
 			SessionId: sur.SessionId, EventTimestamp: datatype.Time(time.Now()),
 		}
-		chargingInterface, err := mongoapi.RestfulAPIGetOne(chargingDatasColl, filter)
-		if err != nil {
+		chargingInterface, err := store.GetTariff(ctx, subscriberId, rg)
+		if err != nil && !errors.Is(err, db.ErrNotFound) {
 			logger.ChargingdataPostLog.Errorf("Get tariff error: %+v", err)
 			sendServiceUsageAnswer(c, m, diam.UnableToComply, &sua)
 			return

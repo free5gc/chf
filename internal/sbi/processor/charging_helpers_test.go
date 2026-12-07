@@ -20,6 +20,7 @@ import (
 	"github.com/free5gc/chf/cdr/cdrType"
 	"github.com/free5gc/chf/internal/charging"
 	chf_context "github.com/free5gc/chf/internal/context"
+	"github.com/free5gc/chf/internal/db/mongodb"
 	"github.com/free5gc/openapi/models"
 )
 
@@ -94,9 +95,9 @@ func chargingAPIResponse(
 	ctx, _ := gin.CreateTestContext(recorder)
 	switch operation {
 	case chargingUpdateOperation:
-		p.HandleChargingdataUpdate(ctx, request, ref)
+		p.HandleChargingdataUpdate(ctx, request, ref, false)
 	case chargingReleaseOperation:
-		p.HandleChargingdataRelease(ctx, request, ref)
+		p.HandleChargingdataRelease(ctx, request, ref, false)
 	default:
 		t.Fatalf("unknown operation %s", operation)
 	}
@@ -162,7 +163,7 @@ func useMongoQuotaAccount(
 		"ueId": subscriber, "ratingGroup": 10, "quota": balance,
 	})
 	require.NoError(t, err)
-	accounts := charging.NewAccounts(db)
+	accounts := charging.NewAccounts(mongodb.NewStore(db))
 	t.Cleanup(accounts.Stop)
 	p.accountDebit = func(_ *chf_context.ChfUe, request *charging_datatype.AccountDebitRequest) (
 		*charging_datatype.AccountDebitResponse, error,

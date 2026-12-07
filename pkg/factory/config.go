@@ -70,6 +70,7 @@ type Info struct {
 }
 
 type Configuration struct {
+	Db                  *DbConfig      `yaml:"db,omitempty" valid:"-"`
 	ReadIdleTimeout     *time.Duration `yaml:"readIdleTimeout,omitempty" valid:"optional"`
 	PingTimeout         *time.Duration `yaml:"pingTimeout,omitempty" valid:"optional"`
 	IdleTimeout         *time.Duration `yaml:"idleTimeout,omitempty" valid:"optional"`
@@ -80,7 +81,7 @@ type Configuration struct {
 	ServiceNameList     []string       `yaml:"serviceNameList,omitempty" valid:"required"`
 	NrfUri              string         `yaml:"nrfUri,omitempty" valid:"required, url"`
 	NrfCertPem          string         `yaml:"nrfCertPem,omitempty" valid:"optional"`
-	Mongodb             *Mongodb       `yaml:"mongodb" valid:"required"`
+	Mongodb             *Mongodb       `yaml:"mongodb,omitempty" valid:"-"`
 	VolumeLimit         int32          `yaml:"volumeLimit,omitempty" valid:"optional"`
 	VolumeLimitPDU      int32          `yaml:"volumeLimitPDU,omitempty" valid:"optional"`
 	ReserveQuotaRatio   int32          `yaml:"reserveQuotaRatio,omitempty" valid:"optional"`
@@ -128,6 +129,9 @@ func (c *Configuration) validate() (bool, error) {
 		return false, fmt.Errorf("chargingRetryRetention %s must be at least %s and less than %s; "+
 			"write a duration with its unit, such as 60s", retention, MinChargingRetryRetention,
 			MaxChargingRetryRetention)
+	}
+	if _, err := c.DatabaseConfig(); err != nil {
+		return false, govalidator.Errors{err}
 	}
 	if c.AccountResultCapacity < 0 {
 		return false, fmt.Errorf("accountResultCapacity must not be negative")

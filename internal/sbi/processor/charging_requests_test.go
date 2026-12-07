@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"sync"
@@ -745,4 +746,66 @@ func TestChargingRequestErrorsFollowSBICauses(t *testing.T) {
 	require.NotNil(t, problem)
 	require.Equal(t, int32(http.StatusNotFound), problem.Status)
 	require.Equal(t, "USER_UNKNOWN", problem.Cause)
+}
+
+func TestMongoUnnumberedSMFUpdates(t *testing.T) {
+	db := testutil.Mongo(t)
+	p, request, ref := chargingRequestSession(t)
+	useMongoQuotaAccount(t, p, db, request.SubscriberIdentifier, "1000")
+	start := time.Now().UTC()
+	ue, ok := chf_context.GetSelf().ChfUeFindBySupi(request.SubscriberIdentifier)
+	require.True(t, ok)
+	ue.CDRProgress = map[string]charging.CDRProgress{ref: {LegacyTime: start}}
+	request.InvocationSequenceNumber = 0
+	stamp := start.Add(time.Millisecond)
+	request.InvocationTimeStamp = &stamp
+	request.MultipleUnitUsage = []models.Chf_ConvCharging_MultipleUnitUsage{onlineQuotaUsage("upf-a", 0, true)}
+	first, problem := p.chargingDataUpdate(request, ref, true)
+	require.Nil(t, problem)
+	requireQuotaBalance(t, db, request.SubscriberIdentifier, 900)
+	retry := request
+	retry.RetransmissionIndicator = true
+	replay, problem := p.chargingDataUpdate(retry, ref, true)
+	require.Nil(t, problem)
+	firstJSON, err := json.Marshal(first)
+	require.NoError(t, err)
+	replayJSON, err := json.Marshal(replay)
+	require.NoError(t, err)
+	require.JSONEq(t, string(firstJSON), string(replayJSON))
+	requireQuotaBalance(t, db, request.SubscriberIdentifier, 900)
+
+	later := stamp.Add(time.Millisecond)
+	request.InvocationTimeStamp = &later
+	request.MultipleUnitUsage = []models.Chf_ConvCharging_MultipleUnitUsage{onlineQuotaUsage("upf-a", 100, true)}
+	retry = request
+	retry.RetransmissionIndicator = true
+	_, problem = p.chargingDataUpdate(retry, ref, true)
+	require.NotNil(t, problem)
+	requireQuotaBalance(t, db, request.SubscriberIdentifier, 900)
+	_, problem = p.chargingDataUpdate(request, ref, true)
+	require.Nil(t, problem)
+	requireQuotaBalance(t, db, request.SubscriberIdentifier, 800)
+
+	// Model eviction of both response bodies. Applied usage still has a resource watermark.
+	p.requests.Retire(ref)
+	request.InvocationTimeStamp = &stamp
+	_, problem = p.chargingDataUpdate(request, ref, true)
+	require.NotNil(t, problem)
+	requireQuotaBalance(t, db, request.SubscriberIdentifier, 800)
+}
+
+func TestNumberedResourceRejectsUnnumberedUpdates(t *testing.T) {
+	p, request, ref := chargingRequestSession(t)
+	stamp := time.Now().UTC()
+	request.InvocationTimeStamp = &stamp
+	request.InvocationSequenceNumber = 0
+	_, problem := p.chargingDataUpdate(request, ref, true)
+	require.NotNil(t, problem)
+
+	// Explicit zero is a valid numbered invocation; a different body cannot reuse it.
+	_, problem = p.chargingDataUpdate(request, ref, false)
+	require.Nil(t, problem)
+	request.MultipleUnitUsage[0].UsedUnitContainer[0].TotalVolume++
+	_, problem = p.chargingDataUpdate(request, ref, false)
+	require.NotNil(t, problem)
 }

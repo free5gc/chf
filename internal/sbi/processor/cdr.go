@@ -658,6 +658,7 @@ func (p *Processor) applyChargingCDR(ue *chf_context.ChfUe, record *charging.Rec
 	}
 	progress = ue.CDRProgress[record.Session]
 	progress.Sequence = record.Sequence
+	progress.LegacyTime = record.LegacyTime
 	ue.CDRProgress[record.Session] = progress
 	return p.flushCDRs(ue)
 }
