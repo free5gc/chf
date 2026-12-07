@@ -746,3 +746,22 @@ func TestChargingRequestErrorsFollowSBICauses(t *testing.T) {
 	require.Equal(t, int32(http.StatusNotFound), problem.Status)
 	require.Equal(t, "USER_UNKNOWN", problem.Cause)
 }
+
+func TestInitialNumberedTwoCreatesNoResource(t *testing.T) {
+	const supi = "imsi-208930000002525"
+	p := &Processor{}
+	t.Cleanup(p.requests.Stop)
+	response, location, problem := p.ChargingDataCreate(models.Chf_ConvCharging_ChargingDataRequest{
+		SubscriberIdentifier: supi, InvocationSequenceNumber: 2,
+		NfConsumerIdentification: &models.Chf_ConvCharging_NFIdentification{
+			NodeFunctionality: models.Chf_ConvCharging_NodeFunctionality_SMF, NFName: "smf-test",
+		},
+	})
+	require.Nil(t, response)
+	require.Empty(t, location)
+	require.NotNil(t, problem)
+	require.Equal(t, http.StatusBadRequest, int(problem.Status))
+	require.Equal(t, "MANDATORY_IE_INCORRECT", problem.Cause)
+	_, found := chf_context.GetSelf().ChfUeFindBySupi(supi)
+	require.False(t, found, "a rejected Initial must not create the subscriber's charging context")
+}
