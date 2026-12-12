@@ -563,6 +563,10 @@ func (p *Processor) prepareCDRChange(
 			return nil, err
 		}
 	}
+	// TS 32.291 6.1.5.2.2: an Update may replace this resource's callback.
+	if operation == chargingUpdateOperation && data.NotifyUri != "" {
+		change.After.NotifyURI = data.NotifyUri
+	}
 	return change, nil
 }
 
@@ -653,7 +657,8 @@ func (p *Processor) applyChargingCDR(ue *chf_context.ChfUe, record *charging.Rec
 		stamp = *data.InvocationTimeStamp
 	}
 	state := &charging.CDRState{
-		Subscriber: ue.Supi, NotifyURI: ue.NotifyUri, Current: ue.Cdr[record.Session], Closed: progress.Closed,
+		Subscriber: ue.Supi, NotifyURI: ue.NotifyURIs[record.Session],
+		Current: ue.Cdr[record.Session], Closed: progress.Closed,
 	}
 	change, err := p.prepareCDRChange(state, data, record.Operation, partial, abnormal, stamp)
 	if err != nil {
@@ -681,7 +686,7 @@ func installCDRChange(ue *chf_context.ChfUe, ref, eventID string, change *cdrCha
 		ue.CDRProgress = make(map[string]charging.CDRProgress)
 	}
 	ue.Cdr[ref] = change.After.Current
-	ue.NotifyUri = change.After.NotifyURI
+	ue.SetNotifyURI(ref, change.After.NotifyURI)
 	ue.CDRProgress[ref] = charging.CDRProgress{
 		EventID: eventID, Closed: change.After.Closed,
 	}

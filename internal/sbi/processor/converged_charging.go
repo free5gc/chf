@@ -115,7 +115,18 @@ func (p *Processor) NotifyRecharge(ueId string, rg int32) {
 
 	ue.CULock.Lock()
 	active, rechargeErr := p.rechargeQuotas(ue, rg)
-	notifyURI := ue.NotifyUri
+	// Quotas are scoped by resource and UPF. Notify each affected live
+	// resource once, even when several UPFs share the rating group.
+	notifyURIs := make(map[string]string)
+	for key, state := range ue.Quotas {
+		ref := key.ChargingDataRef
+		if key.RatingGroup != rg || state.Closed || ue.Cdr[ref] == nil || ue.CDRProgress[ref].Closed {
+			continue
+		}
+		if uri := ue.NotifyURIs[ref]; uri != "" {
+			notifyURIs[ref] = uri
+		}
+	}
 	ue.CULock.Unlock()
 	if rechargeErr != nil {
 		logger.NotifyEventLog.Errorf("Queue quota recharge: %v", rechargeErr)
@@ -133,7 +144,10 @@ func (p *Processor) NotifyRecharge(ueId string, rg int32) {
 		ReauthorizationDetails: reauthorizationDetails,
 	}
 
-	p.SendChargingNotification(notifyURI, notifyRequest)
+	// Callback HTTP requests must not hold the UE's charging lock.
+	for _, notifyURI := range notifyURIs {
+		p.SendChargingNotification(notifyURI, notifyRequest)
+	}
 }
 
 func (p *Processor) SendChargingNotification(
@@ -262,7 +276,6 @@ func (p *Processor) ChargingDataCreate(
 		ue.CULock.Lock()
 	}
 	defer ue.CULock.Unlock()
-	ue.NotifyUri = chargingData.NotifyUri
 
 	consumerId := chargingData.NfConsumerIdentification.NFName
 	chargingSessionId = ueId + "-" + consumerId + "-" + uuid.NewString()
@@ -330,6 +343,8 @@ func (p *Processor) ChargingDataCreate(
 	created = true
 	if chargingData.OneTimeEvent {
 		retireChargingResource(ue, chargingSessionId)
+	} else {
+		ue.SetNotifyURI(chargingSessionId, chargingData.NotifyUri)
 	}
 	return &responseBody, locationURI, nil
 }
@@ -488,9 +503,11 @@ func (p *Processor) BuildOnlineChargingDataCreateResopone(
 	ue *chf_context.ChfUe, chargingData models.Chf_ConvCharging_ChargingDataRequest, chargingSessionId string,
 ) (models.Chf_ConvCharging_ChargingDataResponse, error) {
 	logger.ChargingdataPostLog.Info("In Build Online Charging Data Create Resopone")
-	ue.NotifyUri = chargingData.NotifyUri
 
 	multipleUnitInformation, _, err := p.sessionChargingReservation(chargingData, chargingSessionId, nil, nil)
+	if err == nil {
+		ue.SetNotifyURI(chargingSessionId, chargingData.NotifyUri)
+	}
 
 	responseBody := models.Chf_ConvCharging_ChargingDataResponse{
 		MultipleUnitInformation: multipleUnitInformation,
