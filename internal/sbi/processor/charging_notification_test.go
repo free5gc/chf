@@ -328,3 +328,32 @@ func TestChargingNotificationSkipsClosedResourceAwaitingCDRRetry(t *testing.T) {
 	p.NotifyRecharge(request.SubscriberIdentifier, 10)
 	requireChargingNotifications(t)
 }
+
+func TestChargingNotificationReplacesURIOnlyAfterCDRRetrySucceeds(t *testing.T) {
+	p, request := notificationProcessor(t)
+	resource := createNotificationResource(t, p, request, "/original", notificationUsage(10, "upf-a"))
+	resource.request.InvocationSequenceNumber++
+	resource.request.NotifyUri = chargingNotificationBaseURL + "/replacement"
+
+	writer := p.cdrWriter
+	p.cdrWriter = func(string, []*cdrType.CHFRecord) error {
+		return errors.New("temporary CDR write failure")
+	}
+	response, problem := p.ChargingDataUpdate(resource.request, resource.ref)
+	require.Nil(t, response)
+	require.NotNil(t, problem)
+	require.EqualValues(t, http.StatusInternalServerError, problem.Status)
+
+	expectChargingNotification("/original", 10, http.StatusNoContent)
+	p.NotifyRecharge(request.SubscriberIdentifier, 10)
+	requireChargingNotifications(t)
+
+	p.cdrWriter = writer
+	response, problem = p.ChargingDataUpdate(resource.request, resource.ref)
+	require.Nil(t, problem)
+	require.NotNil(t, response)
+
+	expectChargingNotification("/replacement", 10, http.StatusNoContent)
+	p.NotifyRecharge(request.SubscriberIdentifier, 10)
+	requireChargingNotifications(t)
+}

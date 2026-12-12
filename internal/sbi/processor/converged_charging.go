@@ -426,6 +426,9 @@ func (p *Processor) ChargingDataUpdate(
 	if encodeErr != nil {
 		return nil, p.failChargingRequest(record, encodeErr)
 	}
+	// TS 32.291 §6.1.5.2.2: an Update may replace the callback. Keep the old URI
+	// while a failed CDR write awaits a retry of the same invocation.
+	ue.SetNotifyURI(chargingSessionId, chargingData.NotifyUri)
 	p.requests.Finish(record, charging.Result{Status: http.StatusOK, Body: body}, charging.Succeeded)
 	for key, state := range ue.Quotas {
 		if state.Closed {
