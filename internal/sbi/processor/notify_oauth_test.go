@@ -41,6 +41,7 @@ func TestMongoChargingRechargeReauthorizesWithNewBalance(t *testing.T) {
 	db := testutil.Mongo(t)
 	p, request, ref := chargingRequestSession(t)
 	useMongoQuotaAccount(t, p, db, request.SubscriberIdentifier, "50")
+	request.NotifyUri = baseURL + "/notify"
 	request.MultipleUnitUsage = []models.Chf_ConvCharging_MultipleUnitUsage{onlineQuotaUsage("upf-a", 0, true)}
 	response, problem := p.ChargingDataUpdate(request, ref)
 	require.Nil(t, problem)
@@ -62,8 +63,6 @@ func TestMongoChargingRechargeReauthorizesWithNewBalance(t *testing.T) {
 		return body.NotificationType == models.Chf_ConvCharging_NotificationType_REAUTHORIZATION &&
 			len(body.ReauthorizationDetails) == 1 && body.ReauthorizationDetails[0].RatingGroup == 10, nil
 	}).Reply(http.StatusNoContent)
-	ue, _ := chf_context.GetSelf().ChfUeFindBySupi(request.SubscriberIdentifier)
-	ue.NotifyUri = baseURL + "/notify"
 	p.NotifyRecharge(request.SubscriberIdentifier, 10)
 	require.True(t, gock.IsDone(), "expected a REAUTHORIZATION notification")
 

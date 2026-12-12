@@ -8,7 +8,6 @@ import (
 
 type CDRState struct {
 	Subscriber string
-	NotifyURI  string
 	Current    *cdrType.CHFRecord
 	Closed     bool
 }
