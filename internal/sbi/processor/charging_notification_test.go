@@ -357,3 +357,66 @@ func TestChargingNotificationReplacesURIOnlyAfterCDRRetrySucceeds(t *testing.T) 
 	p.NotifyRecharge(request.SubscriberIdentifier, 10)
 	requireChargingNotifications(t)
 }
+
+func TestChargingNotificationPendingResource(t *testing.T) {
+	for _, action := range []string{"replace URI", "release", "final usage"} {
+		t.Run(action, func(t *testing.T) {
+			p, request := notificationProcessor(t)
+			ue, ok := chf_context.GetSelf().ChfUeFindBySupi(request.SubscriberIdentifier)
+			require.True(t, ok)
+			a := createNotificationResource(t, p, request, "/a", notificationUsage(10, "upf-a"))
+			b := createNotificationResource(t, p, request, "/b", notificationUsage(10, "upf-b"))
+
+			// Block whichever callback arrives first. Map iteration order is unspecified.
+			entered := make(chan string, 1)
+			resume, done := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(resume) })
+			gock.New(chargingNotificationBaseURL).Post("/[ab]$").AddMatcher(
+				func(r *http.Request, _ *gock.Request) (bool, error) {
+					entered <- r.URL.Path
+					<-resume
+					return true, nil
+				}).Reply(http.StatusNoContent)
+			if action == "replace URI" {
+				expectChargingNotification("/latest", 10, http.StatusNoContent)
+			}
+			go func() {
+				defer close(done)
+				p.NotifyRecharge(request.SubscriberIdentifier, 10)
+			}()
+			t.Cleanup(func() {
+				unblock()
+				<-done
+			})
+			pending := a
+			select {
+			case first := <-entered:
+				if first == "/a" {
+					pending = b
+				}
+			case <-done:
+				t.Fatal("no callback received")
+			}
+
+			require.True(t, ue.CULock.TryLock(), "callback I/O must not hold the UE lock")
+			ue.CULock.Unlock()
+			pending.request.InvocationSequenceNumber++
+			switch action {
+			case "replace URI":
+				pending.request.NotifyUri = chargingNotificationBaseURL + "/latest"
+				_, problem := p.ChargingDataUpdate(pending.request, pending.ref)
+				require.Nil(t, problem)
+			case "release":
+				pending.request.MultipleUnitUsage[0].RequestedUnit = nil
+				require.Nil(t, p.ChargingDataRelease(pending.request, pending.ref))
+			case "final usage":
+				pending.request.MultipleUnitUsage[0].RequestedUnit = nil
+				_, problem := p.ChargingDataUpdate(pending.request, pending.ref)
+				require.Nil(t, problem)
+			}
+			unblock()
+			<-done
+			requireChargingNotifications(t)
+		})
+	}
+}

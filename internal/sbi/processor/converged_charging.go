@@ -115,16 +115,11 @@ func (p *Processor) NotifyRecharge(ueId string, rg int32) {
 
 	ue.CULock.Lock()
 	active, rechargeErr := p.rechargeQuotas(ue, rg)
-	// Quotas are scoped by resource and UPF. Notify each affected live
-	// resource once, even when several UPFs share the rating group.
-	notifyURIs := make(map[string]string)
+	// Deduplicate UPFs by resource, even when resources share a callback.
+	refs := make(map[string]struct{})
 	for key, state := range ue.Quotas {
-		ref := key.ChargingDataRef
-		if key.RatingGroup != rg || state.Closed || ue.Cdr[ref] == nil || ue.CDRProgress[ref].Closed {
-			continue
-		}
-		if uri := ue.NotifyURIs[ref]; uri != "" {
-			notifyURIs[ref] = uri
+		if key.RatingGroup == rg && !state.Closed {
+			refs[key.ChargingDataRef] = struct{}{}
 		}
 	}
 	ue.CULock.Unlock()
@@ -144,10 +139,29 @@ func (p *Processor) NotifyRecharge(ueId string, rg int32) {
 		ReauthorizationDetails: reauthorizationDetails,
 	}
 
-	// Callback HTTP requests must not hold the UE's charging lock.
-	for _, notifyURI := range notifyURIs {
-		p.SendChargingNotification(notifyURI, notifyRequest)
+	// An earlier callback can block while other resources update or release.
+	for ref := range refs {
+		if uri := rechargeNotificationURI(ue, ref, rg); uri != "" {
+			p.SendChargingNotification(uri, notifyRequest)
+		}
 	}
+}
+
+// TS 32.290 Table 7.1 requires the latest callback URI at notification time.
+// Resolve it under the UE lock, then release the lock before HTTP delivery.
+func rechargeNotificationURI(ue *chf_context.ChfUe, ref string, rg int32) string {
+	ue.CULock.Lock()
+	defer ue.CULock.Unlock()
+
+	if ue.Cdr[ref] == nil || ue.CDRProgress[ref].Closed {
+		return ""
+	}
+	for key, state := range ue.Quotas {
+		if key.ChargingDataRef == ref && key.RatingGroup == rg && !state.Closed {
+			return ue.NotifyURIs[ref]
+		}
+	}
+	return ""
 }
 
 func (p *Processor) SendChargingNotification(
