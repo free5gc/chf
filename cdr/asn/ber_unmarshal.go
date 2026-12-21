@@ -80,6 +80,17 @@ func parseBool(b byte) (bool, error) {
 	return b != 0, nil
 }
 
+// fieldMatchesTag reports whether a struct field with params can hold the
+// element whose header is tal. A field without a tag number is encoded with
+// its universal tag; only the class is compared, so any universal element
+// fills the next untagged field.
+func fieldMatchesTag(params fieldParameters, tal tagAndLen) bool {
+	if params.tagNumber == nil {
+		return tal.class == ClassUniversal
+	}
+	return *params.tagNumber == tal.tagNumber
+}
+
 // ParseField is the main parsing function. Given a byte slice containing type value,
 // it will try to parse a suitable ASN.1 value out and store it
 // in the given Value. TODO : ObjectIdenfier
@@ -126,8 +137,9 @@ func ParseField(v reflect.Value, bytes []byte, params fieldParameters) error {
 		v.Set(reflect.ValueOf(Enumerated(val)))
 		return nil
 	case NullType:
-		val := true
-		v.Set(reflect.ValueOf(val))
+		// A NULL-typed value, not a bare bool: reflect.Set panics on the type
+		// mismatch otherwise.
+		v.Set(reflect.ValueOf(NULL(true)))
 		return nil
 	}
 	switch val := v; val.Kind() {
@@ -179,14 +191,17 @@ func ParseField(v reflect.Value, bytes []byte, params fieldParameters) error {
 				offset := 0
 				// embed choice type
 				if params.tagNumber != nil {
-					tal, talOff, err = parseTagAndLength(bytes[talOff:])
-					if err != nil {
-						return err
+					// The alternative is the TLV inside the explicit tag: select
+					// it by the inner tag and parse from the inner header on.
+					inner, innerHdrLen, parse_err := parseTagAndLength(bytes[talOff:])
+					if parse_err != nil {
+						return parse_err
 					}
-					if int64(talOff)+tal.len > int64(len(bytes)) {
+					if int64(talOff)+int64(innerHdrLen)+inner.len > int64(len(bytes)) {
 						return fmt.Errorf("type value out of range")
 					}
 					offset += talOff
+					tal = inner
 				}
 
 				for i := 1; i < structType.NumField(); i++ {
@@ -235,7 +250,7 @@ func ParseField(v reflect.Value, bytes []byte, params fieldParameters) error {
 					if params.openType {
 						return fmt.Errorf("openType is not implemented")
 					}
-					if *structParams[current].tagNumber == talNow.tagNumber {
+					if fieldMatchesTag(structParams[current], talNow) {
 						if err = ParseField(val.Field(current), bytes[offset:next], structParams[current]); err != nil {
 							return err
 						}
@@ -296,8 +311,14 @@ func ParseField(v reflect.Value, bytes []byte, params fieldParameters) error {
 
 		sliceLen := len(valArray)
 		newSlice := reflect.MakeSlice(sliceType, sliceLen, sliceLen)
+		// The encoder clears the tag parameter for slice elements (the
+		// context-specific tag belongs to the slice itself, ber_marshal.go);
+		// mirror that here, otherwise CHOICE elements are parsed as embedded
+		// (tagged) choices and fail.
+		elemParams := params
+		elemParams.tagNumber = nil
 		for i := 0; i < sliceLen; i++ {
-			errParse := ParseField(newSlice.Index(i), valArray[i], params)
+			errParse := ParseField(newSlice.Index(i), valArray[i], elemParams)
 			if errParse != nil {
 				return errParse
 			}
