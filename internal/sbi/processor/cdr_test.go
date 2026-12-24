@@ -144,7 +144,7 @@ func TestCDRHistorySurvivesCompactionReleaseAndNewResource(t *testing.T) {
 func decodeCDRFile(t *testing.T, name string) []*cdrType.CHFRecord {
 	t.Helper()
 	var file cdrFile.CDRFile
-	file.Decoding(name)
+	require.NoError(t, file.Decoding(name))
 	var records []*cdrType.CHFRecord
 	ids := make(map[string]bool)
 	for _, encoded := range file.CdrList {
