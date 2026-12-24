@@ -330,6 +330,7 @@ func (p *Processor) validateChargingSequence(ue *chf_context.ChfUe, record *char
 func retireChargingResource(ue *chf_context.ChfUe, ref string) {
 	delete(ue.Cdr, ref)
 	delete(ue.CDRProgress, ref)
+	delete(ue.NotifyURIs, ref)
 	for key := range ue.Quotas {
 		if key.ChargingDataRef == ref {
 			delete(ue.Quotas, key)

@@ -21,12 +21,13 @@ type ChfUe struct {
 	Quotas           map[charging.QuotaKey]charging.QuotaState
 	PendingRecharges map[charging.QuotaKey]bool
 	CDRProgress      map[string]charging.CDRProgress
+	// NotifyURIs holds each charging resource's callback; guarded by CULock.
+	NotifyURIs map[string]string
 
 	QuotaValidityTime    int32
 	VolumeLimit          int32
 	VolumeLimitPDU       int32
 	VolumeThresholdRate  float32
-	NotifyUri            string
 	RecordSequenceNumber int64
 
 	// ABMF
@@ -49,6 +50,18 @@ type ChfUe struct {
 	CULock sync.Mutex
 }
 
+// SetNotifyURI preserves the registered callback when an update omits it.
+// Callers serialize changes with CULock.
+func (ue *ChfUe) SetNotifyURI(chargingDataRef, notifyURI string) {
+	if notifyURI == "" {
+		return
+	}
+	if ue.NotifyURIs == nil {
+		ue.NotifyURIs = make(map[string]string)
+	}
+	ue.NotifyURIs[chargingDataRef] = notifyURI
+}
+
 // RechargeRatingGroup reactivates live quotas without reopening final reports.
 // Callers serialize changes with CULock.
 func (ue *ChfUe) RechargeRatingGroup(ratingGroup int32) bool {
@@ -69,6 +82,7 @@ func (ue *ChfUe) init() {
 	config := factory.ChfConfig
 	ue.Records = []*cdrType.CHFRecord{}
 	ue.Cdr = make(map[string]*cdrType.CHFRecord)
+	ue.NotifyURIs = make(map[string]string)
 	ue.Records = []*cdrType.CHFRecord{}
 	ue.VolumeLimit = config.Configuration.VolumeLimit
 	ue.VolumeLimitPDU = config.Configuration.VolumeLimitPDU
