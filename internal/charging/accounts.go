@@ -12,10 +12,9 @@ import (
 
 	"github.com/fiorix/go-diameter/diam"
 	"github.com/fiorix/go-diameter/diam/datatype"
-	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/mongo"
 
 	charging_datatype "github.com/free5gc/chf/ccs_diameter/datatype"
+	"github.com/free5gc/chf/internal/db"
 )
 
 // ErrChargingDataNotFound identifies a missing subscriber rating or balance record.
@@ -24,10 +23,6 @@ var ErrChargingDataNotFound = errors.New("charging data not found")
 // ErrAccountNotFound is the balance-record case of ErrChargingDataNotFound.
 var ErrAccountNotFound = fmt.Errorf("%w: no account", ErrChargingDataNotFound)
 
-type account struct {
-	ID    any    `bson:"_id"`
-	Quota string `bson:"quota"`
-}
 type accountResult struct {
 	fingerprint string
 	body        []byte
@@ -50,7 +45,7 @@ type Accounts struct {
 
 	mu       sync.Mutex
 	closed   bool
-	policies *mongo.Collection
+	policies db.ChfDbOperation
 	results  map[string]*accountResult
 	locks    map[string]*accountLock
 }
@@ -60,8 +55,8 @@ type accountLock struct {
 	refs int
 }
 
-func NewAccounts(db *mongo.Database) *Accounts {
-	return &Accounts{policies: db.Collection("policyData.ues.chargingData"), results: make(map[string]*accountResult)}
+func NewAccounts(store db.ChfDbOperation) *Accounts {
+	return &Accounts{policies: store, results: make(map[string]*accountResult)}
 }
 
 func (a *Accounts) window() time.Duration {
@@ -275,11 +270,11 @@ func (a *Accounts) Apply(
 	opCtx, cancel := context.WithTimeout(ctx, a.timeout())
 	defer cancel()
 	expires := stamp.Add(window)
-	filter := bson.M{"ueId": subscriber, "ratingGroup": ratingGroup}
 	for attempt := 0; attempt < 32; attempt++ {
-		var balance account
-		if err = a.policies.FindOne(opCtx, filter).Decode(&balance); err != nil {
-			if errors.Is(err, mongo.ErrNoDocuments) {
+		var balance db.Balance
+		balance, err = a.policies.GetQuota(opCtx, subscriber, uint32(ratingGroup))
+		if err != nil {
+			if errors.Is(err, db.ErrNotFound) {
 				return nil, fmt.Errorf("%w for subscriber %s rating group %d",
 					ErrAccountNotFound, subscriber, ratingGroup)
 			}
@@ -298,8 +293,7 @@ func (a *Accounts) Apply(
 			return nil, encodeErr
 		}
 		// Do not overwrite a concurrent Webconsole adjustment with a stale balance.
-		result, updateErr := a.policies.UpdateOne(opCtx, bson.M{"_id": balance.ID, "quota": balance.Quota},
-			bson.M{"$set": bson.M{"quota": strconv.FormatInt(remaining, 10)}})
+		matched, updateErr := a.policies.PutQuota(opCtx, balance, strconv.FormatInt(remaining, 10))
 		if updateErr != nil {
 			// A lost database reply does not prove the debit failed. Keep this operation
 			// blocked in memory instead of issuing a second debit with the same identity.
@@ -309,7 +303,7 @@ func (a *Accounts) Apply(
 			a.mu.Unlock()
 			return nil, unknown
 		}
-		if result.MatchedCount == 1 {
+		if matched {
 			a.mu.Lock()
 			a.cacheResult(id, &accountResult{fingerprint: fingerprint, body: body, expires: expires})
 			a.mu.Unlock()

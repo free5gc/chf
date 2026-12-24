@@ -32,22 +32,17 @@ import (
 	charging_datatype "github.com/free5gc/chf/ccs_diameter/datatype"
 	charging_dict "github.com/free5gc/chf/ccs_diameter/dict"
 	"github.com/free5gc/chf/internal/charging"
+	"github.com/free5gc/chf/internal/db"
 	"github.com/free5gc/chf/internal/logger"
 	"github.com/free5gc/chf/pkg/factory"
-	"github.com/free5gc/util/mongoapi"
 )
 
-func OpenServer(ctx context.Context, wg *sync.WaitGroup) {
+func OpenServer(ctx context.Context, wg *sync.WaitGroup, store db.ChfDbOperation) {
 	// Load our custom dictionary on top of the default one, which
 	// always have the Base Protocol (RFC6733) and Credit Control
 	// Application (RFC4006).
 	logger.AcctLog.Infof("Open Account Balance Management Server")
-	mongodb := factory.ChfConfig.Configuration.Mongodb
-	if err := mongoapi.SetMongoDB(mongodb.Name, mongodb.Url); err != nil {
-		logger.InitLog.Errorf("Initialize ABMF MongoDB: %v", err)
-		return
-	}
-	accounts := charging.NewAccounts(mongoapi.Client.Database(mongodb.Name))
+	accounts := charging.NewAccounts(store)
 	// Keep results only while the CHF can still retry their invocation.
 	accounts.ReplayWindow = charging.AccountWindowFor(factory.ChfConfig.Configuration.ChargingRetryRetention)
 	accounts.MaxResults = factory.ChfConfig.Configuration.AccountResultCapacity

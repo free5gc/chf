@@ -11,6 +11,8 @@
 package sbi
 
 import (
+	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 
@@ -21,6 +23,32 @@ import (
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/util/metrics/sbi"
 )
+
+// The generated model uses int32 for the sequence, so preserve whether the
+// SMF actually sent zero or omitted the field before passing it to the processor.
+type chargingRequestBody struct {
+	data            models.Chf_ConvCharging_ChargingDataRequest
+	sequenceMissing bool
+}
+
+func (r *chargingRequestBody) UnmarshalJSON(body []byte) error {
+	var wire struct {
+		*models.Chf_ConvCharging_ChargingDataRequest
+		Sequence json.RawMessage `json:"invocationSequenceNumber"`
+	}
+	wire.Chf_ConvCharging_ChargingDataRequest = &r.data
+	if err := json.Unmarshal(body, &wire); err != nil {
+		return err
+	}
+	r.sequenceMissing = wire.Sequence == nil
+	if r.sequenceMissing {
+		return nil
+	}
+	if string(wire.Sequence) == "null" {
+		return errors.New("invocationSequenceNumber must be an integer")
+	}
+	return json.Unmarshal(wire.Sequence, &r.data.InvocationSequenceNumber)
+}
 
 func (s *Server) getConvergenChargingRoutes() []Route {
 	return []Route{
@@ -61,7 +89,7 @@ func (s *Server) getConvergenChargingRoutes() []Route {
 
 // ChargingdataChargingDataRefReleasePost -
 func (s *Server) ChargingdataChargingDataRefReleasePost(c *gin.Context) {
-	var chargingDataReq models.Chf_ConvCharging_ChargingDataRequest
+	var request chargingRequestBody
 
 	requestBody, err := c.GetRawData()
 	if err != nil {
@@ -77,7 +105,7 @@ func (s *Server) ChargingdataChargingDataRefReleasePost(c *gin.Context) {
 		return
 	}
 
-	err = openapi.Deserialize(&chargingDataReq, requestBody, "application/json")
+	err = openapi.Deserialize(&request, requestBody, "application/json")
 	if err != nil {
 		problemDetail := "[Request Body] " + err.Error()
 		rsp := models.ProblemDetails{
@@ -92,12 +120,12 @@ func (s *Server) ChargingdataChargingDataRefReleasePost(c *gin.Context) {
 	}
 	chargingSessionId := c.Param("ChargingDataRef")
 
-	s.Processor().HandleChargingdataRelease(c, chargingDataReq, chargingSessionId)
+	s.Processor().HandleChargingdataRelease(c, request.data, chargingSessionId, request.sequenceMissing)
 }
 
 // ChargingdataChargingDataRefUpdatePost
 func (s *Server) ChargingdataChargingDataRefUpdatePost(c *gin.Context) {
-	var chargingDataReq models.Chf_ConvCharging_ChargingDataRequest
+	var request chargingRequestBody
 
 	requestBody, err := c.GetRawData()
 	if err != nil {
@@ -113,7 +141,7 @@ func (s *Server) ChargingdataChargingDataRefUpdatePost(c *gin.Context) {
 		return
 	}
 
-	err = openapi.Deserialize(&chargingDataReq, requestBody, "application/json")
+	err = openapi.Deserialize(&request, requestBody, "application/json")
 	if err != nil {
 		problemDetail := "[Request Body] " + err.Error()
 		rsp := models.ProblemDetails{
@@ -128,12 +156,12 @@ func (s *Server) ChargingdataChargingDataRefUpdatePost(c *gin.Context) {
 	}
 	chargingSessionId := c.Param("ChargingDataRef")
 
-	s.Processor().HandleChargingdataUpdate(c, chargingDataReq, chargingSessionId)
+	s.Processor().HandleChargingdataUpdate(c, request.data, chargingSessionId, request.sequenceMissing)
 }
 
 // ChargingdataPost
 func (s *Server) ChargingdataPost(c *gin.Context) {
-	var chargingDataReq models.Chf_ConvCharging_ChargingDataRequest
+	var request chargingRequestBody
 
 	requestBody, err := c.GetRawData()
 	if err != nil {
@@ -149,7 +177,7 @@ func (s *Server) ChargingdataPost(c *gin.Context) {
 		return
 	}
 
-	err = openapi.Deserialize(&chargingDataReq, requestBody, "application/json")
+	err = openapi.Deserialize(&request, requestBody, "application/json")
 	if err != nil {
 		problemDetail := "[Request Body] " + err.Error()
 		rsp := models.ProblemDetails{
@@ -163,7 +191,7 @@ func (s *Server) ChargingdataPost(c *gin.Context) {
 		return
 	}
 
-	s.Processor().HandleChargingdataInitial(c, chargingDataReq)
+	s.Processor().HandleChargingdataInitial(c, request.data, request.sequenceMissing)
 }
 
 func (s *Server) RechargeGet(c *gin.Context) {

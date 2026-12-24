@@ -96,10 +96,16 @@ func (p *Processor) sendServiceUsage(ue *chf_context.ChfUe, request *charging_da
 	return rating.SendServiceUsageRequest(ue, request)
 }
 
+func legacySMFInvocation(data models.Chf_ConvCharging_ChargingDataRequest) bool {
+	return data.InvocationTimeStamp != nil && !data.InvocationTimeStamp.IsZero() &&
+		data.NfConsumerIdentification != nil &&
+		data.NfConsumerIdentification.NodeFunctionality == models.Chf_ConvCharging_NodeFunctionality_SMF
+}
+
 // beginChargingRequest only claims or looks up an invocation. Each API owns
 // its typed response, session validation, accounting and CDR processing.
 func (p *Processor) beginChargingRequest(
-	data models.Chf_ConvCharging_ChargingDataRequest, ref, operation string,
+	data models.Chf_ConvCharging_ChargingDataRequest, ref, operation string, sequenceMissing bool,
 ) (*charging.Record, *models.ProblemDetails) {
 	switch {
 	case ref == "":
@@ -124,6 +130,14 @@ func (p *Processor) beginChargingRequest(
 	identity := charging.Identity{
 		Request: body, Session: ref, Sequence: data.InvocationSequenceNumber,
 		Operation: operation, Fingerprint: fingerprint,
+	}
+	if sequenceMissing {
+		if !legacySMFInvocation(data) {
+			return nil, invalidChargingRequest("MANDATORY_IE_MISSING", "/invocationSequenceNumber",
+				"missing charging invocation sequence")
+		}
+		identity.LegacyTime = data.InvocationTimeStamp.UTC()
+		identity.ReplayOnly = data.RetransmissionIndicator
 	}
 	record, err := p.requests.Begin(identity)
 	if err != nil {
@@ -320,7 +334,18 @@ func applyPendingRecharges(ue *chf_context.ChfUe, record *charging.Record) {
 // never turn a previously applied invocation into another debit.
 func (p *Processor) validateChargingSequence(ue *chf_context.ChfUe, record *charging.Record) *models.ProblemDetails {
 	progress := ue.CDRProgress[record.Session]
-	if !record.Retry && progress.EventID != "" && record.Sequence <= progress.Sequence {
+	if record.Retry {
+		return nil
+	}
+	if !record.LegacyTime.IsZero() {
+		// Create must opt the resource into timestamp-based requests. Its watermark
+		// survives response eviction, so even an old unmarked duplicate cannot debit twice.
+		if progress.LegacyTime.IsZero() || !record.LegacyTime.After(progress.LegacyTime) {
+			return p.rejectChargingRequest(record, invalidChargingSequence(charging.ErrExpired))
+		}
+		return nil
+	}
+	if progress.EventID != "" && (!progress.LegacyTime.IsZero() || record.Sequence <= progress.Sequence) {
 		return p.rejectChargingRequest(record, invalidChargingSequence(charging.ErrExpired))
 	}
 	return nil
