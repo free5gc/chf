@@ -201,6 +201,11 @@ func (s *nnrfService) processRegisterResponse(
 		}
 	}
 	if applyOAuth2 {
+		if oauth2 {
+			if err := openapi.ValidateOAuthTLS(string(chfContext.UriScheme), chfContext.NrfUri); err != nil {
+				return err
+			}
+		}
 		return chfContext.SetOAuth2Required(oauth2)
 	} else if oauth2 != chfContext.OAuth2Required {
 		logger.ConsumerLog.Warnf("NRF OAuth2 setting changed to %v, restart CHF to apply it", oauth2)

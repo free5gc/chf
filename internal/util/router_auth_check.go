@@ -7,6 +7,7 @@ import (
 
 	chf_context "github.com/free5gc/chf/internal/context"
 	"github.com/free5gc/chf/internal/logger"
+	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
 )
 
@@ -23,6 +24,13 @@ func NewRouterAuthorizationCheck(serviceName models.Nrf_NFMgmt_ServiceName) *Rou
 }
 
 func (rac *RouterAuthorizationCheck) Check(c *gin.Context, chfContext chf_context.NFContext) {
+	if chfContext.OAuth2Enabled() {
+		if err := openapi.VerifyOAuthClientCertificate(c.Request.TLS); err != nil {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
+			c.Abort()
+			return
+		}
+	}
 	token := c.Request.Header.Get("Authorization")
 	err := chfContext.AuthorizationCheck(token, rac.serviceName)
 	if err != nil {

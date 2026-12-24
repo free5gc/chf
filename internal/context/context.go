@@ -22,6 +22,7 @@ func Init() {
 }
 
 type NFContext interface {
+	OAuth2Enabled() bool
 	AuthorizationCheck(token string, serviceName models.Nrf_NFMgmt_ServiceName) error
 }
 
@@ -189,4 +190,8 @@ func (c *CHFContext) SetOAuth2Required(required bool) error {
 	c.NrfNfInstanceID = nrfNfInstanceID
 	c.OAuth2Required = true
 	return nil
+}
+
+func (c *CHFContext) OAuth2Enabled() bool {
+	return c.OAuth2Required
 }
