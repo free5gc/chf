@@ -174,29 +174,48 @@ func handleSUR() diam.HandlerFunc {
 			return
 		}
 		monetaryTariff := buildTaffif(unitCostStr)
-		unitCost := datatype.Unsigned32(monetaryTariff.RateElement.UnitCost.ValueDigits) *
-			datatype.Unsigned32(math.Pow10(int(monetaryTariff.RateElement.UnitCost.Exponent)))
-		sua.ServiceRating = &charging_datatype.ServiceRating{MonetaryTariff: monetaryTariff}
-
-		switch sr.RequestSubType {
-		// price for the consumed units
-		case charging_datatype.REQ_SUBTYPE_DEBIT:
-			// TS 32.296 types Price as Unsigned32. The CHF splits a debit so
-			// that its price fits; a price that still does not is capped.
-			sua.ServiceRating.AllowedUnits = datatype.Unsigned32(0)
-			sua.ServiceRating.Price = datatype.Unsigned32(
-				min(uint64(sr.ConsumedUnits)*uint64(unitCost), math.MaxUint32))
-		// price for the reserved units
-		case charging_datatype.REQ_SUBTYPE_RESERVE:
-			sua.ServiceRating.AllowedUnits = sr.MonetaryQuota / unitCost
-			sua.ServiceRating.Price = sua.ServiceRating.AllowedUnits * unitCost
-		default:
-			logger.RatingLog.Warnf("Unknow request type")
-			sua.ServiceRating.AllowedUnits = datatype.Unsigned32(0)
-			sua.ServiceRating.Price = datatype.Unsigned32(0)
+		allowedUnits, price, ok := rateServiceUsage(sr, tariffUnitCost(monetaryTariff))
+		if !ok {
+			logger.ChargingdataPostLog.Warnf("Tariff for UE %s rating group %d: unitCost %q cannot price a reservation",
+				subscriberId, rg, unitCostStr)
+			sendServiceUsageAnswer(c, m, charging_code.DiameterUserUnknown, &sua)
+			return
+		}
+		sua.ServiceRating = &charging_datatype.ServiceRating{
+			MonetaryTariff: monetaryTariff, AllowedUnits: allowedUnits, Price: price,
 		}
 
 		sendServiceUsageAnswer(c, m, diam.Success, &sua)
+	}
+}
+
+func tariffUnitCost(tariff *charging_datatype.MonetaryTariff) datatype.Unsigned32 {
+	return datatype.Unsigned32(tariff.RateElement.UnitCost.ValueDigits) *
+		datatype.Unsigned32(math.Pow10(int(tariff.RateElement.UnitCost.Exponent)))
+}
+
+// rateServiceUsage returns the allowed units and the price of sr at unitCost.
+// A reservation at a unit cost of zero has no number of allowed units, so it
+// reports false.
+func rateServiceUsage(sr *charging_datatype.ServiceRating, unitCost datatype.Unsigned32) (
+	allowedUnits, price datatype.Unsigned32, ok bool,
+) {
+	switch sr.RequestSubType {
+	// price for the consumed units
+	case charging_datatype.REQ_SUBTYPE_DEBIT:
+		// TS 32.296 types Price as Unsigned32. The CHF splits a debit so
+		// that its price fits; a price that still does not is capped.
+		return 0, datatype.Unsigned32(min(uint64(sr.ConsumedUnits)*uint64(unitCost), math.MaxUint32)), true
+	// price for the reserved units
+	case charging_datatype.REQ_SUBTYPE_RESERVE:
+		if unitCost == 0 {
+			return 0, 0, false
+		}
+		allowedUnits = sr.MonetaryQuota / unitCost
+		return allowedUnits, allowedUnits * unitCost, true
+	default:
+		logger.RatingLog.Warnf("Unknow request type")
+		return 0, 0, true
 	}
 }
 
