@@ -21,6 +21,8 @@ import (
 	charging_code "github.com/free5gc/chf/ccs_diameter/code"
 	charging_datatype "github.com/free5gc/chf/ccs_diameter/datatype"
 	charging_dict "github.com/free5gc/chf/ccs_diameter/dict"
+	"github.com/free5gc/chf/internal/db"
+	"github.com/free5gc/chf/internal/db/mongodb"
 	"github.com/free5gc/chf/internal/testutil"
 )
 
@@ -124,7 +126,9 @@ func seedPolicyAccount(t *testing.T, db *mongo.Database, quota string) {
 
 func policyBalance(t *testing.T, db *mongo.Database) string {
 	t.Helper()
-	var result account
+	var result struct {
+		Quota string `bson:"quota"`
+	}
 	require.NoError(t, db.Collection("policyData.ues.chargingData").FindOne(context.Background(), bson.M{
 		"ueId": "imsi-208930000001226", "ratingGroup": 10,
 	}).Decode(&result))
@@ -134,7 +138,7 @@ func policyBalance(t *testing.T, db *mongo.Database) string {
 func TestMongoAccountReplayIsLocalAndConcurrentDuplicatesDebitOnce(t *testing.T) {
 	db := testutil.Mongo(t)
 	seedPolicyAccount(t, db, "100")
-	accounts := NewAccounts(db)
+	accounts := NewAccounts(mongodb.NewStore(db))
 	t.Cleanup(accounts.Stop)
 	request := accountRequest()
 	var wg sync.WaitGroup
@@ -160,7 +164,7 @@ func TestMongoAccountUsesWebconsoleBalanceChangesAndRefunds(t *testing.T) {
 	db := testutil.Mongo(t)
 	ctx := context.Background()
 	seedPolicyAccount(t, db, "40")
-	accounts := NewAccounts(db)
+	accounts := NewAccounts(mongodb.NewStore(db))
 	t.Cleanup(accounts.Stop)
 	first := accountRequest()
 	_, err := accounts.Apply(ctx, first)
@@ -381,4 +385,17 @@ func TestAccountWindowIsCheckedAfterLockWait(t *testing.T) {
 		unlock()
 		require.ErrorIs(t, <-done, ErrExpired)
 	})
+}
+
+type missingBalanceStore struct{ db.ChfDbOperation }
+
+func (missingBalanceStore) GetQuota(context.Context, string, uint32) (db.Balance, error) {
+	return db.Balance{}, db.ErrNotFound
+}
+
+func TestMissingBalanceIsReportedToCharging(t *testing.T) {
+	accounts := NewAccounts(missingBalanceStore{})
+	t.Cleanup(accounts.Stop)
+	_, err := accounts.Apply(t.Context(), accountRequest())
+	require.ErrorIs(t, err, ErrAccountNotFound)
 }

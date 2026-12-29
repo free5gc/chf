@@ -74,6 +74,8 @@ type Identity struct {
 	Request     []byte
 	Session     string
 	Sequence    int32
+	LegacyTime  time.Time
+	ReplayOnly  bool // A marked unnumbered retry must match an existing invocation.
 	Operation   string
 	Fingerprint string
 }
@@ -88,7 +90,11 @@ func Digest(v any) (string, error) {
 }
 
 func (i Identity) ID() string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d", i.Session, i.Sequence)))
+	key := fmt.Sprintf("%s\x00%d", i.Session, i.Sequence)
+	if !i.LegacyTime.IsZero() {
+		key = i.Session + "\x00time:" + i.LegacyTime.UTC().Format(time.RFC3339Nano)
+	}
+	sum := sha256.Sum256([]byte(key))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -165,6 +171,9 @@ func (c *RequestCache) Begin(identity Identity) (*Record, error) {
 			record.Retry = true
 		}
 		return &record, nil
+	}
+	if identity.ReplayOnly {
+		return nil, ErrExpired
 	}
 	if c.active[identity.Session] != "" {
 		return nil, ErrPending

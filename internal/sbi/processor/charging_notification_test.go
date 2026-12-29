@@ -52,7 +52,7 @@ func createNotificationResource(
 	consumer := *request.NfConsumerIdentification
 	consumer.NFName = path.Base(callback)
 	request.NfConsumerIdentification = &consumer
-	response, location, problem := p.ChargingDataCreate(request)
+	response, location, problem := p.ChargingDataCreate(request, false)
 	require.Nil(t, problem)
 	require.NotNil(t, response)
 	ref := path.Base(location)
@@ -264,7 +264,7 @@ func TestChargingNotificationFailedCreateAndOneTimeEventKeepExistingURI(t *testi
 	consumer := *request.NfConsumerIdentification
 	consumer.NFPLMNID = &models.PlmnId{Mcc: "invalid", Mnc: "01"}
 	request.NfConsumerIdentification = &consumer
-	response, _, problem := p.ChargingDataCreate(request)
+	response, _, problem := p.ChargingDataCreate(request, false)
 	require.Nil(t, response)
 	require.NotNil(t, problem)
 	expectChargingNotification("/a", 10, http.StatusNoContent)
@@ -274,7 +274,7 @@ func TestChargingNotificationFailedCreateAndOneTimeEventKeepExistingURI(t *testi
 	consumer.NFPLMNID = nil
 	request.NotifyUri = chargingNotificationBaseURL + "/one-time"
 	request.OneTimeEvent = true
-	response, _, problem = p.ChargingDataCreate(request)
+	response, _, problem = p.ChargingDataCreate(request, false)
 	require.Nil(t, problem)
 	require.NotNil(t, response)
 	expectChargingNotification("/a", 10, http.StatusNoContent)
