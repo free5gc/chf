@@ -155,8 +155,8 @@ func TestChargingResourcesDoNotShareQuotaOrTariff(t *testing.T) {
 	require.Equal(t, int32(2), calls.Load())
 	a := charging.QuotaKey{ChargingDataRef: ref, RatingGroup: 10, UPFID: "upf-a"}
 	b := charging.QuotaKey{ChargingDataRef: otherRef, RatingGroup: 10, UPFID: "upf-a"}
-	require.Equal(t, uint32(1), ue.Quotas[a].UnitCost)
-	require.Equal(t, uint32(2), ue.Quotas[b].UnitCost)
+	require.Equal(t, charging.UnitCost{Digits: 1}, ue.Quotas[a].UnitCost)
+	require.Equal(t, charging.UnitCost{Digits: 2}, ue.Quotas[b].UnitCost)
 	p.serviceUsage = fixedQuotaRating(1)
 	request.InvocationSequenceNumber++
 	request.MultipleUnitUsage = []models.Chf_ConvCharging_MultipleUnitUsage{onlineQuotaUsage("upf-a", 40, false)}
@@ -165,7 +165,7 @@ func TestChargingResourcesDoNotShareQuotaOrTariff(t *testing.T) {
 	require.NotContains(t, ue.Quotas, a)
 	require.Equal(t, int64(200), ue.Quotas[b].Reserved)
 	require.False(t, ue.Quotas[b].Closed)
-	require.Equal(t, uint32(2), ue.Quotas[b].UnitCost)
+	require.Equal(t, charging.UnitCost{Digits: 2}, ue.Quotas[b].UnitCost)
 }
 
 func TestChargingExhaustionRechargeAndNewQuotaCycle(t *testing.T) {
@@ -307,7 +307,7 @@ func TestChargingReservationFreezesAllRatingResultsBeforeDebit(t *testing.T) {
 	// RF allowed 80, but 100 reserved account units at the next cost of 2 fund only 50.
 	require.Equal(t, uint64(50), response.MultipleUnitInformation[0].GrantedUnit.TotalVolume)
 	require.Equal(t, int64(100), ue.Quotas[key].Reserved)
-	require.Equal(t, uint32(2), ue.Quotas[key].UnitCost)
+	require.Equal(t, charging.UnitCost{Digits: 2}, ue.Quotas[key].UnitCost)
 }
 
 func TestChargingRatingFailureBeforeReservationDoesNotDebit(t *testing.T) {

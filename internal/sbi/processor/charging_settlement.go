@@ -42,8 +42,8 @@ func (p *Processor) executeSettlementStep(ue *chf_context.ChfUe, step *charging.
 			}
 		}
 	}
-	if info.GrantedUnit != nil && info.GrantedUnit.TotalVolume > 0 && after.UnitCost > 0 {
-		funded := uint64(max(after.Reserved, 0)) / uint64(after.UnitCost)
+	if info.GrantedUnit != nil && info.GrantedUnit.TotalVolume > 0 {
+		funded := after.UnitCost.Units(uint64(max(after.Reserved, 0)))
 		volume := min(uint64(info.GrantedUnit.TotalVolume), funded)
 		info.GrantedUnit = &models.Chf_ConvCharging_GrantedUnit{
 			TotalVolume: volume, DownlinkVolume: volume, UplinkVolume: volume,
