@@ -29,7 +29,7 @@ const (
 // Price that does not fit Unsigned32.
 type volumeTestFunctions struct {
 	t             *testing.T
-	unitCost      uint32
+	tariff        *charging_datatype.MonetaryTariff
 	ratingErr     error
 	noTariff      bool
 	balance       int64
@@ -44,25 +44,22 @@ func (f *volumeTestFunctions) rate(
 		return nil, f.ratingErr
 	}
 	sr := sur.ServiceRating
-	rating := &charging_datatype.ServiceRating{
-		MonetaryTariff: &charging_datatype.MonetaryTariff{
-			RateElement: &charging_datatype.RateElement{
-				UnitCost: &charging_datatype.UnitCost{ValueDigits: datatype.Integer64(f.unitCost)},
-			},
-		},
-	}
+	rating := &charging_datatype.ServiceRating{MonetaryTariff: f.tariff}
+	cost, err := charging.TariffUnitCost(f.tariff)
+	require.NoError(f.t, err)
 	if f.noTariff {
 		rating.MonetaryTariff = nil
 	}
 	switch sr.RequestSubType {
 	case charging_datatype.REQ_SUBTYPE_DEBIT:
 		f.consumedUnits = append(f.consumedUnits, uint64(sr.ConsumedUnits))
-		price := uint64(sr.ConsumedUnits) * uint64(f.unitCost)
+		price := cost.Amount(uint64(sr.ConsumedUnits))
 		require.LessOrEqual(f.t, price, uint64(math.MaxUint32), "Price does not fit Unsigned32")
 		rating.Price = datatype.Unsigned32(price)
 	case charging_datatype.REQ_SUBTYPE_RESERVE:
-		rating.AllowedUnits = sr.MonetaryQuota / datatype.Unsigned32(f.unitCost)
-		rating.Price = rating.AllowedUnits * datatype.Unsigned32(f.unitCost)
+		allowed := min(cost.Units(uint64(sr.MonetaryQuota)), math.MaxUint32)
+		rating.AllowedUnits = datatype.Unsigned32(allowed)
+		rating.Price = datatype.Unsigned32(cost.Amount(allowed))
 	}
 	return &charging_datatype.ServiceUsageResponse{ServiceRating: rating}, nil
 }
@@ -90,9 +87,17 @@ func (f *volumeTestFunctions) debit(
 	return rsp, nil
 }
 
+func testTariff(digits int64, exponent int32) *charging_datatype.MonetaryTariff {
+	return &charging_datatype.MonetaryTariff{RateElement: &charging_datatype.RateElement{
+		UnitCost: &charging_datatype.UnitCost{
+			ValueDigits: datatype.Integer64(digits), Exponent: datatype.Integer32(exponent),
+		},
+	}}
+}
+
 func setupVolumeTest(t *testing.T, unitCost uint32, balance int64) (*volumeTestFunctions, *chf_context.ChfUe) {
 	t.Helper()
-	f := &volumeTestFunctions{t: t, unitCost: unitCost, balance: balance}
+	f := &volumeTestFunctions{t: t, tariff: testTariff(int64(unitCost), 0), balance: balance}
 
 	self := chf_context.GetSelf()
 	prevRatingCfg, prevAbmfCfg := self.RatingCfg, self.AbmfCfg
@@ -123,12 +128,6 @@ func onlineUsage(used uint64, requested *models.Chf_ConvCharging_RequestedUnit,
 			}},
 		}},
 	}
-}
-
-func TestMonetaryUnitsSaturates(t *testing.T) {
-	require.Equal(t, uint64(1<<40)*1000, monetaryUnits(1<<40, 1000))
-	require.Equal(t, uint64(math.MaxInt64), monetaryUnits(math.MaxUint64, 2))
-	require.Equal(t, uint64(math.MaxInt64), monetaryUnits(1<<62, 4))
 }
 
 // A last report is debited in as many rating requests as the Unsigned32
@@ -169,12 +168,12 @@ func TestLastUsageAboveFourGiBIsDebitedExactly(t *testing.T) {
 func TestLastUsageIsSplitByTheCurrentUnitCost(t *testing.T) {
 	f, ue := setupVolumeTest(t, 3, 10_000_000_000)
 	key := charging.QuotaKey{ChargingDataRef: volumeTestRef, RatingGroup: volumeTestRG}
-	ue.Quotas[key] = charging.QuotaState{UnitCost: 1}
+	ue.Quotas[key] = charging.QuotaState{UnitCost: charging.UnitCost{Digits: 1}}
 
 	_, err := f.reserve(onlineUsage(3*gib/2, nil))
 	require.NoError(t, err)
 
-	require.Equal(t, uint32(3), ue.Quotas[key].UnitCost)
+	require.Equal(t, charging.UnitCost{Digits: 3}, ue.Quotas[key].UnitCost)
 	require.Equal(t, int64(10_000_000_000-9*gib/2), f.balance)
 }
 

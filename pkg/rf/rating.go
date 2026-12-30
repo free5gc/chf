@@ -18,11 +18,11 @@ package rf
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log"
 	"math"
 	_ "net/http/pprof"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -35,6 +35,7 @@ import (
 	charging_code "github.com/free5gc/chf/ccs_diameter/code"
 	charging_datatype "github.com/free5gc/chf/ccs_diameter/datatype"
 	charging_dict "github.com/free5gc/chf/ccs_diameter/dict"
+	"github.com/free5gc/chf/internal/charging"
 	"github.com/free5gc/chf/internal/logger"
 	"github.com/free5gc/chf/pkg/factory"
 	"github.com/free5gc/util/mongoapi"
@@ -107,34 +108,50 @@ func printErrors(ec <-chan *diam.ErrorReport) {
 // 	return diam.ListenAndServe(addr, handler, nil)
 // }
 
-func buildTaffif(unitCostStr string) *charging_datatype.MonetaryTariff {
-	// unitCost
-	unitCost := &charging_datatype.UnitCost{}
-
-	dotPos := strings.Index(unitCostStr, ".")
-	if dotPos == -1 {
-		unitCost.Exponent = datatype.Integer32(0)
-		if digit, err := strconv.Atoi(unitCostStr); err == nil {
-			unitCost.ValueDigits = datatype.Integer64(digit)
-		}
-	} else {
-		if digit, err := strconv.Atoi(strings.ReplaceAll(unitCostStr, ".", "")); err == nil {
-			unitCost.ValueDigits = datatype.Integer64(digit)
-		}
-		unitCost.Exponent = datatype.Integer32(len(unitCostStr) - dotPos - 1)
+// buildTariff returns the tariff of a stored unitCost, in monetary units per
+// service unit. The tariff is not scaled, which is a Scale-Factor of one.
+func buildTariff(unitCostStr string) (*charging_datatype.MonetaryTariff, error) {
+	unitCost, err := charging.ParseUnitCost(unitCostStr)
+	if err != nil {
+		return nil, err
 	}
-
 	return &charging_datatype.MonetaryTariff{
 		CurrencyCode: datatype.Unsigned32(901),
-		ScaleFactor: &charging_datatype.ScaleFactor{
-			ValueDigits: datatype.Integer64(0),
-			Exponent:    datatype.Integer32(0),
-		},
+		ScaleFactor:  &charging_datatype.ScaleFactor{ValueDigits: 1},
 		RateElement: &charging_datatype.RateElement{
 			CCUnitType: charging_datatype.MONEY,
 			UnitCost:   unitCost,
 		},
+	}, nil
+}
+
+// rateServiceUsage prices sr with tariff.
+func rateServiceUsage(
+	sr *charging_datatype.ServiceRating, tariff *charging_datatype.MonetaryTariff,
+) (*charging_datatype.ServiceRating, error) {
+	unitCost, err := charging.TariffUnitCost(tariff)
+	if err != nil {
+		return nil, err
 	}
+	rating := &charging_datatype.ServiceRating{MonetaryTariff: tariff}
+	switch sr.RequestSubType {
+	// price for the consumed units
+	case charging_datatype.REQ_SUBTYPE_DEBIT:
+		// TS 32.296 types Price as Unsigned32. The CHF splits a debit so
+		// that its price fits; a price that still does not is capped.
+		rating.Price = datatype.Unsigned32(min(unitCost.Amount(uint64(sr.ConsumedUnits)), math.MaxUint32))
+	// price for the reserved units
+	case charging_datatype.REQ_SUBTYPE_RESERVE:
+		if unitCost.IsZero() {
+			return nil, fmt.Errorf("a zero unit cost cannot price a reservation")
+		}
+		allowed := min(unitCost.Units(uint64(sr.MonetaryQuota)), math.MaxUint32)
+		rating.AllowedUnits = datatype.Unsigned32(allowed)
+		rating.Price = datatype.Unsigned32(unitCost.Amount(allowed))
+	default:
+		logger.RatingLog.Warnf("Unknow request type")
+	}
+	return rating, nil
 }
 
 func handleSUR() diam.HandlerFunc {
@@ -173,27 +190,15 @@ func handleSUR() diam.HandlerFunc {
 			sendServiceUsageAnswer(c, m, charging_code.DiameterUserUnknown, &sua)
 			return
 		}
-		monetaryTariff := buildTaffif(unitCostStr)
-		unitCost := datatype.Unsigned32(monetaryTariff.RateElement.UnitCost.ValueDigits) *
-			datatype.Unsigned32(math.Pow10(int(monetaryTariff.RateElement.UnitCost.Exponent)))
-		sua.ServiceRating = &charging_datatype.ServiceRating{MonetaryTariff: monetaryTariff}
-
-		switch sr.RequestSubType {
-		// price for the consumed units
-		case charging_datatype.REQ_SUBTYPE_DEBIT:
-			// TS 32.296 types Price as Unsigned32. The CHF splits a debit so
-			// that its price fits; a price that still does not is capped.
-			sua.ServiceRating.AllowedUnits = datatype.Unsigned32(0)
-			sua.ServiceRating.Price = datatype.Unsigned32(
-				min(uint64(sr.ConsumedUnits)*uint64(unitCost), math.MaxUint32))
-		// price for the reserved units
-		case charging_datatype.REQ_SUBTYPE_RESERVE:
-			sua.ServiceRating.AllowedUnits = sr.MonetaryQuota / unitCost
-			sua.ServiceRating.Price = sua.ServiceRating.AllowedUnits * unitCost
-		default:
-			logger.RatingLog.Warnf("Unknow request type")
-			sua.ServiceRating.AllowedUnits = datatype.Unsigned32(0)
-			sua.ServiceRating.Price = datatype.Unsigned32(0)
+		monetaryTariff, err := buildTariff(unitCostStr)
+		if err == nil {
+			sua.ServiceRating, err = rateServiceUsage(sr, monetaryTariff)
+		}
+		if err != nil {
+			// A tariff that cannot rate is answered like a missing one.
+			logger.ChargingdataPostLog.Warnf("Unusable tariff for UE %s rating group %d: %v", subscriberId, rg, err)
+			sendServiceUsageAnswer(c, m, charging_code.DiameterUserUnknown, &sua)
+			return
 		}
 
 		sendServiceUsageAnswer(c, m, diam.Success, &sua)

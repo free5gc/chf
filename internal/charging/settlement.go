@@ -24,9 +24,12 @@ type QuotaState struct {
 	Known      bool
 	Reserved   int64
 	RatingType charging_datatype.RequestSubType
-	UnitCost   uint32
-	Exhausted  bool
-	Closed     bool
+	UnitCost   UnitCost
+	// Overpaid is what rounding usage up to whole monetary units has charged
+	// beyond its exact price, in 10^-18 monetary units.
+	Overpaid  uint64
+	Exhausted bool
+	Closed    bool
 }
 
 type RatingExchange struct {

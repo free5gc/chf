@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"math/bits"
 	"net/http"
 	"strconv"
 	"strings"
@@ -41,28 +40,20 @@ func min[T constraints.Ordered](a, b T) T {
 // types as Unsigned32.
 const maxReUnits = math.MaxUint32
 
-// monetaryUnits returns units × unitCost, saturated at math.MaxInt64, the
-// largest balance the account function holds.
-func monetaryUnits(units uint64, unitCost uint32) uint64 {
-	hi, lo := bits.Mul64(units, uint64(unitCost))
-	if hi != 0 || lo > math.MaxInt64 {
-		return math.MaxInt64
-	}
-	return lo
-}
-
 // priceConsumedUnits prices consumedUnits with as many debit rating requests
 // as the Unsigned32 ConsumedUnits and Price AVPs need, at most maxReUnits
 // monetary units each, and returns the summed price, saturated at
 // math.MaxInt64. It first reads the current unit cost with a debit request for
 // zero units, which needs no division in the rating function, and fails
 // instead of assuming a unit cost when the rating function does not answer.
+// Each price is rounded up on its own, so overpaid is carried over the
+// requests as in UnitCost.Charge, and what is left of it is returned.
 func (p *Processor) priceConsumedUnits(
 	ue *chf_context.ChfUe, rg int32, sur *charging_datatype.ServiceUsageRequest, consumedUnits uint64,
-	ratings *[]charging.RatingExchange,
-) (uint64, uint32, error) {
+	overpaid uint64, ratings *[]charging.RatingExchange,
+) (uint64, uint64, charging.UnitCost, error) {
 	chunk := uint64(maxReUnits)
-	var cost uint32
+	var cost charging.UnitCost
 	if consumedUnits > 0 {
 		sur.ServiceRating = &charging_datatype.ServiceRating{
 			ServiceIdentifier: datatype.Unsigned32(rg),
@@ -70,15 +61,13 @@ func (p *Processor) priceConsumedUnits(
 		}
 		response, err := p.captureServiceUsage(ue, sur, ratings)
 		if err != nil {
-			return 0, 0, err
+			return 0, 0, charging.UnitCost{}, err
 		}
 		cost, err = unitCostOf(response)
 		if err != nil {
-			return 0, 0, err
+			return 0, 0, charging.UnitCost{}, err
 		}
-		if cost > 1 {
-			chunk /= uint64(cost)
-		}
+		chunk = min(chunk, cost.Units(maxReUnits))
 	}
 	var price uint64
 	for {
@@ -90,15 +79,20 @@ func (p *Processor) priceConsumedUnits(
 		}
 		response, err := p.captureServiceUsage(ue, sur, ratings)
 		if err != nil {
-			return 0, 0, err
+			return 0, 0, charging.UnitCost{}, err
 		}
 		if response.ServiceRating == nil {
-			return 0, 0, fmt.Errorf("rating response is missing service rating")
+			return 0, 0, charging.UnitCost{}, fmt.Errorf("rating response is missing service rating")
 		}
-		price = min(price+uint64(response.ServiceRating.Price), math.MaxInt64)
+		part := uint64(response.ServiceRating.Price)
+		// A rating function that does not round up keeps its own price.
+		if part == cost.Amount(units) {
+			part, overpaid = cost.Charge(units, overpaid)
+		}
+		price = min(price+part, math.MaxInt64)
 		consumedUnits -= units
 		if consumedUnits == 0 || price == math.MaxInt64 {
-			return price, cost, nil
+			return price, overpaid, cost, nil
 		}
 	}
 }
@@ -552,9 +546,9 @@ func (p *Processor) BuildConvergedChargingDataUpdateResopone(
 func (p *Processor) getUnitCost(
 	ue *chf_context.ChfUe, rg int32, sur *charging_datatype.ServiceUsageRequest,
 	ratings *[]charging.RatingExchange,
-) (uint32, error) {
+) (charging.UnitCost, error) {
 	if sur == nil {
-		return 0, fmt.Errorf("service usage request is nil")
+		return charging.UnitCost{}, fmt.Errorf("service usage request is nil")
 	}
 	sur.ServiceRating = &charging_datatype.ServiceRating{
 		ServiceIdentifier: datatype.Unsigned32(rg),
@@ -563,19 +557,16 @@ func (p *Processor) getUnitCost(
 	}
 	response, err := p.captureServiceUsage(ue, sur, ratings)
 	if err != nil {
-		return 0, err
+		return charging.UnitCost{}, err
 	}
 	return unitCostOf(response)
 }
 
-func unitCostOf(response *charging_datatype.ServiceUsageResponse) (uint32, error) {
-	if response == nil || response.ServiceRating == nil || response.ServiceRating.MonetaryTariff == nil ||
-		response.ServiceRating.MonetaryTariff.RateElement == nil ||
-		response.ServiceRating.MonetaryTariff.RateElement.UnitCost == nil {
-		return 0, fmt.Errorf("rating response is missing unit cost")
+func unitCostOf(response *charging_datatype.ServiceUsageResponse) (charging.UnitCost, error) {
+	if response == nil || response.ServiceRating == nil {
+		return charging.UnitCost{}, fmt.Errorf("rating response is missing unit cost")
 	}
-	cost := response.ServiceRating.MonetaryTariff.RateElement.UnitCost
-	return uint32(cost.ValueDigits) * uint32(math.Pow10(int(cost.Exponent))), nil
+	return charging.TariffUnitCost(response.ServiceRating.MonetaryTariff)
 }
 
 // 32.296 6.2.2.3.1: Service usage request method with reservation
@@ -664,6 +655,7 @@ func (p *Processor) sessionChargingReservation(
 			before, known := ue.Quotas[key]
 			before.Known = known
 			reservedQuota, ratingType, unitCost := before.Reserved, before.RatingType, before.UnitCost
+			overpaid := before.Overpaid
 			exhausted, closed := before.Exhausted, before.Closed
 			if !before.Known {
 				ratingType = charging_datatype.REQ_SUBTYPE_RESERVE
@@ -785,11 +777,14 @@ func (p *Processor) sessionChargingReservation(
 					requestedTotalVolume = unitUsage.RequestedUnit.TotalVolume
 				}
 
-				usedQuota := monetaryUnits(totalUsedUnit, unitCost)
-				requestedQuota = min(monetaryUnits(requestedTotalVolume, unitCost), maxReUnits)
+				var usedQuota uint64
+				usedQuota, overpaid = unitCost.Charge(totalUsedUnit, overpaid)
+				// AllowedUnits is Unsigned32, so no more units can be granted at once.
+				requestedQuota = min(unitCost.Amount(min(requestedTotalVolume, maxReUnits)), maxReUnits)
 				reservedQuota = max(reservedQuota, int64(usedQuota)-math.MaxInt64) - int64(usedQuota)
 
-				if reservedQuota <= 0 {
+				// A rest that pays for no unit would be granted as zero volume.
+				if reservedQuota <= 0 || unitCost.Units(uint64(reservedQuota)) == 0 {
 					reserveQuota := min(uint64(-reservedQuota)+requestedQuota, math.MaxInt64)
 					ccr.CcRequestType = charging_datatype.UPDATE_REQUEST
 					ccr.RequestedAction = charging_datatype.DIRECT_DEBITING
@@ -890,10 +885,11 @@ func (p *Processor) sessionChargingReservation(
 			case charging_datatype.REQ_SUBTYPE_DEBIT:
 				logger.ChargingdataPostLog.Info("Debit mode, will not grant unit")
 				// retrieved tarrif for final pricing
-				price, cost, err := p.priceConsumedUnits(ue, rg, sur, totalUsedUnit, &ratings)
+				price, credit, cost, err := p.priceConsumedUnits(ue, rg, sur, totalUsedUnit, overpaid, &ratings)
 				if err != nil {
 					return fmt.Errorf("rating operation: %w", err)
 				}
+				overpaid = credit
 				if totalUsedUnit > 0 {
 					unitCost = cost
 				}
@@ -947,7 +943,7 @@ func (p *Processor) sessionChargingReservation(
 				UsageIndex: unitUsageNum, QuotaKey: key, RatingGroup: rg, UPFID: unitUsage.UPFID,
 				Before: before, Planned: charging.QuotaState{
 					Known: true, Reserved: reservedQuota, RatingType: ratingType, UnitCost: unitCost,
-					Exhausted: exhausted, Closed: closed,
+					Overpaid: overpaid, Exhausted: exhausted, Closed: closed,
 				},
 				Ratings: ratings, AccountRequest: accountRequest, AddGrantedUnits: addGrantedUnits,
 				UnitInformation: unitInformation, PartialRecord: partialRecord,
